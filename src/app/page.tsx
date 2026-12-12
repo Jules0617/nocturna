@@ -93,7 +93,15 @@ export default function NocturnaPage() {
   }, [loadProjects]);
 
   const runMission = useCallback(
-    async (rawMission: string, improve: boolean, model: string, mode: AgentMode) => {
+    async (
+      rawMission: string,
+      improve: boolean,
+      model: string,
+      mode: AgentMode,
+      files?: Array<{ path: string; content: string }>,
+      prevName?: string,
+      prevEntry?: string
+    ) => {
       const text = rawMission.trim();
       if (!text) return;
       setActiveMission(text);
@@ -108,6 +116,9 @@ export default function NocturnaPage() {
             mission: text,
             model,
             improve: improve || mode.improve,
+            ...(files && files.length > 0 ? { files } : {}),
+            ...(prevName ? { name: prevName } : {}),
+            ...(prevEntry ? { entry: prevEntry } : {}),
           }),
         });
         const data = (await res.json()) as AgentResponse;
@@ -138,9 +149,21 @@ export default function NocturnaPage() {
     [selectedModel, agentMode, runMission]
   );
 
-  const handleImprove = useCallback(() => {
-    void runMission(activeMission, true, selectedModel, agentMode);
-  }, [activeMission, selectedModel, agentMode, runMission]);
+  const handleImprove = useCallback(
+    (files: Array<{ path: string; content: string }>) => {
+      if (!result) return;
+      void runMission(
+        activeMission,
+        true,
+        selectedModel,
+        agentMode,
+        files,
+        result.project.name,
+        result.project.entry
+      );
+    },
+    [result, activeMission, selectedModel, agentMode, runMission]
+  );
 
   const handleNewMission = useCallback(() => {
     setPhase("home");

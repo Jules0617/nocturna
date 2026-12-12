@@ -1,14 +1,30 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Code2, Eye, FileText, Loader2, Plus, Sparkles } from "lucide-react";
+import { useCallback, useMemo, useState } from "react";
+import {
+  CheckCircle2,
+  Code2,
+  Download,
+  Eye,
+  FileText,
+  Loader2,
+  Plus,
+  Sparkles,
+  Terminal,
+} from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+
+export interface ResultFile {
+  path: string;
+  size: number;
+  content: string | null;
+}
 
 export interface AgentResult {
   name: string;
   description: string;
   entry: string;
-  files: Array<{ path: string; size: number }>;
+  files: ResultFile[];
   previewable: boolean;
 }
 
@@ -17,20 +33,84 @@ interface MissionResultProps {
   provider: string;
   durationMs: number;
   onNewMission: () => void;
-  onImprove: () => void;
+  onImprove: (files: Array<{ path: string; content: string }>) => void;
   improving: boolean;
-}
-
-interface FileContent {
-  path: string;
-  content: string;
-  binary: boolean;
-  truncated: boolean;
 }
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} o`;
   return `${(bytes / 1024).toFixed(1)} Ko`;
+}
+
+/** Normalise un chemin relatif : "assets/./x.css", "css/../a.js" → "a.js". */
+function normalizePath(p: string): string {
+  const parts: string[] = [];
+  for (const seg of p.replace(/\\/g, "/").replace(/^\//, "").split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") parts.pop();
+    else parts.push(seg);
+  }
+  return parts.join("/");
+}
+
+/** Un href/src est externe (http/https/protocol-relative/data/...) → on ne l'inline pas. */
+function isExternalRef(ref: string): boolean {
+  return /^(https?:)?\/\//i.test(ref) || /^(data|mailto|blob|javascript):/i.test(ref);
+}
+
+const extractAttr = (attrs: string, name: string): string | null => {
+  const m = attrs.match(new RegExp(`${name}\\s*=\\s*["']([^"']*)["']`, "i"));
+  return m ? m[1] : null;
+};
+
+/**
+ * Construit le HTML d'aperçu côté client : inline les <link rel="stylesheet">
+ * et <script src> locaux à partir des fichiers fournis, laisse les URLs
+ * externes (Google Fonts) telles quelles.
+ */
+export function buildPreviewDoc(files: ResultFile[], entry: string): string | null {
+  const byPath = new Map<string, string>();
+  for (const f of files) {
+    if (typeof f.content === "string") byPath.set(normalizePath(f.path), f.content);
+  }
+  const entryNorm = normalizePath(entry);
+  const html = byPath.get(entryNorm);
+  if (html === undefined) return null;
+
+  const entryDir = entryNorm.includes("/")
+    ? entryNorm.slice(0, entryNorm.lastIndexOf("/") + 1)
+    : "";
+
+  const resolveRef = (ref: string): string | null => {
+    const clean = ref.split(/[?#]/)[0];
+    if (!clean || isExternalRef(clean)) return null;
+    return normalizePath(entryDir + clean.replace(/^\/+/, ""));
+  };
+
+  // 1) <link rel="stylesheet" href="local.css"> → <style>
+  let out = html.replace(/<link\b[^>]*>/gi, (tag) => {
+    if (!/rel\s*=\s*["']?stylesheet["']?/i.test(tag)) return tag;
+    const href = extractAttr(tag, "href");
+    if (!href) return tag;
+    const key = resolveRef(href);
+    const content = key ? byPath.get(key) : undefined;
+    if (content === undefined) return `<!-- fichier non fourni: ${href} -->`;
+    return `<style>\n${content}\n</style>`;
+  });
+
+  // 2) <script src="local.js">…</script> → <script>…</script>
+  out = out.replace(
+    /<script\b([^>]*)\ssrc\s*=\s*["']([^"']+)["']([^>]*)>([\s\S]*?)<\/script>/gi,
+    (match, before: string, src: string, after: string) => {
+      const key = resolveRef(src);
+      const content = key ? byPath.get(key) : undefined;
+      if (content === undefined) return match; // externe ou manquant → inchangé
+      const typeAttr = extractAttr(`${before} ${after}`, "type");
+      return `<script${typeAttr ? ` type="${typeAttr}"` : ""}>\n${content}\n</script>`;
+    }
+  );
+
+  return out;
 }
 
 export default function MissionResult({
@@ -41,43 +121,46 @@ export default function MissionResult({
   onImprove,
   improving,
 }: MissionResultProps) {
-  const [activeFile, setActiveFile] = useState<string | null>(result.entry);
-  const [fileContent, setFileContent] = useState<FileContent | null>(null);
-  const [fileLoading, setFileLoading] = useState(false);
+  const [activeFile, setActiveFile] = useState<string>(result.entry);
+  const [prevResultName, setPrevResultName] = useState(result.name);
 
-  const previewUrl = result.previewable
-    ? `/api/nocturna/preview?name=${encodeURIComponent(result.name)}&file=${encodeURIComponent(result.entry)}`
-    : null;
+  // Réinitialise la sélection quand un nouveau résultat arrive (pattern reset-during-render).
+  if (prevResultName !== result.name) {
+    setPrevResultName(result.name);
+    setActiveFile(result.entry);
+  }
 
-  const openFile = useCallback(
-    async (relPath: string) => {
-      setActiveFile(relPath);
-      setFileLoading(true);
-      try {
-        const res = await fetch(
-          `/api/nocturna/project?name=${encodeURIComponent(result.name)}&file=${encodeURIComponent(relPath)}`
-        );
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
-        setFileContent(data as FileContent);
-      } catch (err) {
-        setFileContent({
-          path: relPath,
-          content: `Erreur de lecture : ${(err as Error).message}`,
-          binary: false,
-          truncated: false,
-        });
-      } finally {
-        setFileLoading(false);
-      }
-    },
-    [result.name]
+  const previewDoc = useMemo(
+    () => (result.previewable ? buildPreviewDoc(result.files, result.entry) : null),
+    [result.files, result.entry, result.previewable]
   );
 
-  // Charge le premier fichier au montage.
-  useEffect(() => {
-    if (result.files.length > 0) void openFile(result.entry);
-  }, [result.name, openFile, result.files.length, result.entry]);
+  const activeContent = useMemo(
+    () => result.files.find((f) => f.path === activeFile)?.content ?? null,
+    [result.files, activeFile]
+  );
+
+  const handleImprove = useCallback(() => {
+    const files = result.files
+      .filter((f) => typeof f.content === "string")
+      .map((f) => ({ path: f.path, content: f.content as string }));
+    onImprove(files);
+  }, [result.files, onImprove]);
+
+  const handleDownload = useCallback(() => {
+    if (activeContent === null) return;
+    const blob = new Blob([activeContent], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = activeFile.split("/").pop() || "fichier.txt";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, [activeContent, activeFile]);
+
+  const isEntryHtml = result.entry.toLowerCase().endsWith(".html");
 
   return (
     <section aria-label="Résultat de la mission" className="mx-auto w-full max-w-3xl px-4 py-8">
@@ -103,8 +186,10 @@ export default function MissionResult({
             <li key={f.path} className="border-b border-black/[0.05] last:border-b-0">
               <button
                 type="button"
-                onClick={() => void openFile(f.path)}
-                className="flex w-full items-center gap-2 px-4 py-2.5 text-left transition-colors duration-150 hover:bg-black/[0.03]"
+                onClick={() => setActiveFile(f.path)}
+                className={`flex w-full items-center gap-2 px-4 py-2.5 text-left transition-colors duration-150 hover:bg-black/[0.03] ${
+                  activeFile === f.path ? "bg-black/[0.04]" : ""
+                }`}
               >
                 <FileText className="h-4 w-4 shrink-0 text-[#2d2a26]/40" aria-hidden />
                 <span className="min-w-0 flex-1 truncate font-mono text-[13px] text-[#2d2a26]">
@@ -118,7 +203,7 @@ export default function MissionResult({
       </div>
 
       {/* Aperçu / Code */}
-      <Tabs defaultValue={result.previewable ? "preview" : "code"} className="w-full">
+      <Tabs defaultValue={result.previewable && previewDoc ? "preview" : "code"} className="w-full">
         <TabsList className="mb-4 rounded-full border border-black/[0.08] bg-white p-1">
           {result.previewable && (
             <TabsTrigger
@@ -140,33 +225,54 @@ export default function MissionResult({
 
         {result.previewable && (
           <TabsContent value="preview">
-            <iframe
-              title={`Aperçu de ${result.name}`}
-              src={previewUrl ?? undefined}
-              sandbox="allow-scripts allow-forms"
-              className="h-[70vh] w-full rounded-2xl border border-black/[0.08] bg-white"
-            />
+            {previewDoc ? (
+              <iframe
+                title={`Aperçu de ${result.name}`}
+                srcDoc={previewDoc}
+                sandbox="allow-scripts allow-forms allow-popups"
+                className="h-[70vh] w-full rounded-2xl border border-black/[0.08] bg-white"
+              />
+            ) : (
+              <p className="rounded-2xl border border-dashed border-black/[0.15] px-4 py-8 text-center text-sm text-[#2d2a26]/60">
+                Aperçu indisponible : le contenu de {result.entry} n&apos;a pas été renvoyé
+                (fichier volumineux).
+              </p>
+            )}
           </TabsContent>
         )}
 
         <TabsContent value="code">
           <div className="overflow-hidden rounded-2xl border border-black/[0.08] bg-white">
-            <div className="flex items-center gap-2 border-b border-black/[0.06] px-4 py-2.5">
-              <span className="font-mono text-xs text-[#2d2a26]/70">
-                {activeFile ?? "aucun fichier"}
+            <div className="flex items-center justify-between gap-2 border-b border-black/[0.06] px-4 py-2.5">
+              <span className="flex min-w-0 items-center gap-2">
+                <FileText className="h-3.5 w-3.5 shrink-0 text-[#2d2a26]/40" aria-hidden />
+                <span className="truncate font-mono text-xs text-[#2d2a26]/70">{activeFile}</span>
               </span>
-              {fileLoading && <Loader2 className="h-3.5 w-3.5 animate-spin text-[#2d2a26]/50" aria-hidden />}
+              {activeContent !== null && (
+                <button
+                  type="button"
+                  onClick={handleDownload}
+                  className="inline-flex min-h-[32px] shrink-0 items-center gap-1.5 rounded-full border border-black/[0.12] px-3 py-1 text-xs font-medium text-[#2d2a26] transition-colors duration-150 hover:bg-black/[0.04]"
+                  aria-label={`Télécharger ${activeFile}`}
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden />
+                  Télécharger
+                </button>
+              )}
             </div>
             <pre className="max-h-[60vh] overflow-auto p-4 font-mono text-xs leading-relaxed text-[#2d2a26] [scrollbar-width:thin] [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-black/15 [&::-webkit-scrollbar-track]:bg-transparent">
-              {fileLoading
-                ? "Chargement..."
-                : fileContent
-                  ? fileContent.binary
-                    ? "(fichier binaire — contenu non affichable)"
-                    : fileContent.content || "(fichier vide)"
-                  : "Clique sur un fichier ci-dessus pour afficher son contenu."}
+              {activeContent !== null
+                ? activeContent || "(fichier vide)"
+                : "(fichier volumineux — contenu non renvoyé par l'API)"}
             </pre>
           </div>
+          {!isEntryHtml && (
+            <p className="mt-3 flex items-start gap-2 rounded-xl border border-black/[0.08] bg-white px-4 py-3 text-xs text-[#2d2a26]/60">
+              <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
+              Point d&apos;entrée non HTML : exécution locale requise (ex. `python {activeFile}`
+              ou `node server.js`) — pas d&apos;aperçu navigateur possible.
+            </p>
+          )}
         </TabsContent>
       </Tabs>
 
@@ -182,7 +288,7 @@ export default function MissionResult({
         </button>
         <button
           type="button"
-          onClick={onImprove}
+          onClick={handleImprove}
           disabled={improving}
           className="inline-flex min-h-[44px] items-center gap-2 rounded-full border border-black/[0.15] bg-transparent px-5 py-2.5 text-sm font-medium text-[#2d2a26] transition-colors duration-150 hover:bg-black/[0.04] disabled:opacity-50"
         >

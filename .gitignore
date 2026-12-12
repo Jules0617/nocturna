@@ -49,3 +49,4 @@ nocturna/*.db
 *.log
 .claude/
 .vercel
+tsconfig.tsbuildinfo

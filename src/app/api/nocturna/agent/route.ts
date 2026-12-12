@@ -24,6 +24,9 @@ interface GeneratedProject {
   files: GeneratedFile[];
 }
 
+const MAX_TOTAL_CONTENT = 400 * 1024; // cap global du contenu renvoyé au client
+const MAX_SINGLE_CONTENT = 60 * 1024; // cap par fichier quand le cap global est dépassé
+
 const SYSTEM_PROMPT = `Nocturna est un agent IA codeur qui génère des projets complets.
 Tu DOIS retourner UNIQUEMENT un JSON valide, sans texte avant ni après, au format exact :
 {"name": "slug-court", "description": "une phrase", "entry": "index.html", "files": [{"path":"index.html","content":"..."}]}
@@ -279,6 +282,13 @@ function writeProjectFiles(projectDir: string, files: GeneratedFile[]): number {
   return written;
 }
 
+/** Incrémente la version d'un nom de projet : cafe_parisien → cafe_parisien_v2 → _v3... */
+function nextVersionName(prevName: string): string {
+  const m = prevName.match(/^(.*)_v(\d+)$/);
+  if (m) return `${m[1]}_v${parseInt(m[2], 10) + 1}`;
+  return `${prevName}_v2`;
+}
+
 /* --------------------------- Log JSONL --------------------------- */
 
 function appendAgentLog(entry: Record<string, unknown>): void {
@@ -315,6 +325,20 @@ export async function POST(request: NextRequest) {
   const improve = body.improve === true;
   const model =
     typeof body.model === "string" && body.model.trim() ? body.model.trim() : undefined;
+  const clientName = typeof body.name === "string" && body.name.trim() ? slugify(body.name) : null;
+  const clientEntry = typeof body.entry === "string" && body.entry.trim() ? body.entry.trim() : null;
+
+  // Fichiers fournis par le client (source de vérité en improve, le workspace peut être vide).
+  const clientFiles: GeneratedFile[] = [];
+  if (Array.isArray(body.files)) {
+    for (const f of body.files.slice(0, MAX_FILES)) {
+      if (typeof f !== "object" || f === null) continue;
+      const entry = f as Record<string, unknown>;
+      const rel = typeof entry.path === "string" ? safeRelPath(entry.path) : null;
+      const content = typeof entry.content === "string" ? entry.content : "";
+      if (rel && content) clientFiles.push({ path: rel, content });
+    }
+  }
 
   if (!mission) {
     return NextResponse.json(
@@ -330,22 +354,49 @@ export async function POST(request: NextRequest) {
   }
 
   const fallbackSlug = slugify(mission.slice(0, 60));
+  const useClientFiles = improve && clientFiles.length > 0;
 
   try {
-    /* --- Génération (JSON complet, puis fallback par fichier) --- */
-    const { project: parsed, provider: genProvider, model: genModel } = await generateProject(
-      mission,
-      improve,
-      model,
-      fallbackSlug
-    );
-    const gen = { provider: genProvider, model: genModel, content: "" };
-    /* --- Écriture des fichiers --- */
-    const { dir: targetDir, name: finalName } = resolveTargetDir(parsed.name);
-    fs.mkdirSync(targetDir, { recursive: true });
-    const written = writeProjectFiles(targetDir, parsed.files);
+    /* --- Source du projet : fichiers client (improve) ou génération LLM --- */
+    let parsed: GeneratedProject;
+    let genProvider = "client";
+    let genModel = "fichiers-client";
 
-    if (written === 0) {
+    if (useClientFiles) {
+      const baseName = clientName ? nextVersionName(clientName) : nextVersionName(fallbackSlug);
+      const entry =
+        clientEntry && clientFiles.some((f) => f.path === clientEntry)
+          ? clientEntry
+          : (clientFiles.find((f) => f.path.toLowerCase().endsWith(".html"))?.path ??
+            clientFiles[0].path);
+      parsed = {
+        name: baseName,
+        description: `Version améliorée — ${mission.slice(0, 250)}`,
+        entry,
+        files: clientFiles,
+      };
+    } else {
+      const generated = await generateProject(mission, improve, model, fallbackSlug);
+      parsed = generated.project;
+      genProvider = generated.provider;
+      genModel = generated.model;
+    }
+
+    /* --- Écriture des fichiers (best-effort en mode fichiers client) --- */
+    let written = 0;
+    let targetDir: string | null = null;
+    let finalName = parsed.name;
+    try {
+      const target = resolveTargetDir(parsed.name);
+      targetDir = target.dir;
+      finalName = target.name;
+      fs.mkdirSync(targetDir, { recursive: true });
+      written = writeProjectFiles(targetDir, parsed.files);
+    } catch {
+      /* Workspace indisponible (Vercel éphémère) : on continue, le client a le contenu. */
+    }
+
+    if (!useClientFiles && written === 0 && targetDir) {
       fs.rmSync(targetDir, { recursive: true, force: true });
       return NextResponse.json(
         { error: "Aucun fichier valide n'a été généré (chemins invalides ?). Réessaie." },
@@ -353,7 +404,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    /* --- Appel 2 : revue (improve=true) --- */
+    /* --- Revue (improve=true) : les corrections sont fusionnées dans parsed.files --- */
     if (improve) {
       try {
         const filesSummary = parsed.files
@@ -389,26 +440,39 @@ export async function POST(request: NextRequest) {
               const content = typeof entry.content === "string" ? entry.content : "";
               if (rel && content) corrections.push({ path: rel, content });
             }
-            writeProjectFiles(targetDir, corrections);
+            // Fusion : remplace le contenu des fichiers existants, ajoute les nouveaux.
+            for (const c of corrections) {
+              const existing = parsed.files.find((f) => f.path === c.path);
+              if (existing) existing.content = c.content;
+              else parsed.files.push(c);
+            }
+            if (targetDir) {
+              try {
+                writeProjectFiles(targetDir, corrections);
+              } catch {
+                /* best-effort */
+              }
+            }
           }
         }
       } catch {
-        /* La revue est best-effort : on garde le projet généré. */
+        /* La revue est best-effort : on garde le projet courant. */
       }
     }
 
-    /* --- Réponse --- */
-    const filesOnDisk: Array<{ path: string; size: number }> = [];
-    for (const f of parsed.files) {
-      const rel = safeRelPath(f.path);
-      if (!rel) continue;
-      const abs = path.join(targetDir, rel);
-      try {
-        filesOnDisk.push({ path: rel, size: fs.statSync(abs).size });
-      } catch {
-        /* ignoré */
-      }
-    }
+    /* --- Réponse : fichiers avec contenu (caps de sécurité) --- */
+    const finalFiles = parsed.files.slice(0, MAX_FILES).map((f) => ({
+      path: f.path,
+      content: f.content,
+      size: Buffer.byteLength(f.content, "utf8"),
+    }));
+    const totalBytes = finalFiles.reduce((acc, f) => acc + f.size, 0);
+    const includeAll = totalBytes <= MAX_TOTAL_CONTENT;
+    const filesOut = finalFiles.map((f) => ({
+      path: f.path,
+      size: f.size,
+      content: includeAll || f.size <= MAX_SINGLE_CONTENT ? f.content : null,
+    }));
 
     const previewable = parsed.entry.toLowerCase().endsWith(".html");
     const durationMs = Date.now() - started;
@@ -417,7 +481,7 @@ export async function POST(request: NextRequest) {
       ts: new Date().toISOString(),
       mission: mission.slice(0, 200),
       name: finalName,
-      provider: gen.provider,
+      provider: genProvider,
       durationMs,
     });
 
@@ -427,11 +491,11 @@ export async function POST(request: NextRequest) {
         name: finalName,
         description: parsed.description,
         entry: parsed.entry,
-        files: filesOnDisk,
+        files: filesOut,
         previewable,
       },
-      provider: gen.provider,
-      model: gen.model,
+      provider: genProvider,
+      model: genModel,
       durationMs,
       improved: improve,
     });
