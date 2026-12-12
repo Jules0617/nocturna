@@ -1,4 +1,6 @@
-# 🌙 Nocturna — Agent IA codeur autonome
+# 🌙 Nocturna — Agent IA conversationnel & codeur (v5)
+
+> Développé par **Delfa Frost** — [github.com/Jules0617](https://github.com/Jules0617)
 
 Nocturna est un **agent de codage autonome** propulsé par des LLM **100 % gratuits** (gpt4free + OpenRouter `:free`). Il conçoit, code, teste et corrige seul des projets réels : sites web, algorithmes, APIs, applications Android — comme Bolt.new ou Lovable, mais open source et sans frais.
 
@@ -95,6 +97,19 @@ Variables d'environnement optionnelles :
 | **gpt4free** (défaut) | Cascade `AnyProvider` | ❌ Aucune |
 | **OpenRouter** `:free` | Llama 3.3 70B, DeepSeek V3 | Optionnelle |
 | **OpenAI-compat** | Tout endpoint compatible | ✅ |
+
+## 🧠 Pipeline de compréhension (v5 — interface conversationnelle)
+
+L'interface web (`src/app/page.tsx`) est un **agent conversationnel style Claude** avec un pipeline en 2 étapes :
+
+1. **Compréhension de l'intention** — heuristique locale (économise un appel LLM pour les messages courts/évidents), puis **planner LLM** (JSON : `intent` ∈ chat|code|problem|search|clarify, `needs_realtime`, `search_queries`, `goal`).
+2. **Recherche temps réel** — si `needs_realtime` : Bing RSS + Google News RSS (sans clé, voir `src/lib/web-search.ts`), les résultats sont injectés dans le prompt et les sources `[1](url)` sont rendues en chips cliquables.
+3. **Résolution** — Delfa Gemini v3 par défaut (chaîne de secours : delfa-gemini → deepseek-v4 → pollinations), réponse directe avec artifacts ` ```nocturna-artifact ` rendus dans un panneau live.
+
+## 👤 Auteur — Delfa Frost
+
+- GitHub : [github.com/Jules0617](https://github.com/Jules0617)
+- API IA gratuites fournies par Delfa : [delfaapi.vercel.app](https://delfaapi.vercel.app) (Gemini v3, Gemini, DeepSeek V4 — sans clé)
 
 ## 📄 Licence
 

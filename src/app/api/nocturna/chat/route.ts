@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { slugify } from "@/lib/nocturna-server";
 import { chatLLM, listModels, type LLMMessage } from "@/lib/free-llm";
 import { safeRelPath, overwriteProjectDir, appendAgentLog } from "@/lib/workspace";
+import { searchWeb, formatSearchContext } from "@/lib/web-search";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -97,6 +98,136 @@ function coerceArtifact(parsed: Record<string, unknown> | null): ChatArtifact | 
   return { name, entry, files };
 }
 
+/* --------------------------- Compréhension (planner + heuristique) --------------------------- */
+
+interface IntentAnalysis {
+  intent: "chat" | "code" | "problem" | "search" | "clarify";
+  needs_realtime: boolean;
+  search_queries: string[];
+  goal: string;
+}
+
+const PLANNER_SYSTEM =
+  'Tu es le planificateur de Nocturna. Analyse le DERNIER message utilisateur dans son contexte. Réponds UNIQUEMENT avec JSON : {"intent":"chat"|"code"|"problem"|"search"|"clarify", "needs_realtime": bool, "search_queries": string[] (0-2, en français, vides si pas besoin), "goal": "reformulation concise du vrai besoin en 1 phrase"}. needs_realtime=true si : actualités, prix/cours, météo, sorties récentes, versions, événements datés, scores, "aujourd\'hui/actuellement/dernier".';
+
+const REALTIME_KEYWORDS = [
+  "actualit",
+  "news",
+  "aujourd",
+  "prix",
+  "météo",
+  "meteo",
+  "cours de",
+  "dernière version",
+  "derniere version",
+  "dernier",
+  "dernière",
+  "actuellement",
+  "en ce moment",
+  "score",
+  "bourse",
+  "bitcoin",
+  "crypto",
+  "sortie",
+];
+
+const CODE_KEYWORDS = [
+  "crée",
+  "cree",
+  "génère",
+  "genere",
+  "construis",
+  "développe",
+  "developpe",
+  "implémente",
+  "implemente",
+  "code",
+  "site",
+  "page",
+  "application",
+  " app ",
+  "algorithme",
+  "portfolio",
+  "vitrine",
+  "erreur",
+  "bug",
+  "débogue",
+  "debug",
+  "corrige",
+  "fonction",
+  "script",
+];
+
+function isNewsQuery(text: string): boolean {
+  const t = text.toLowerCase();
+  return t.includes("actualit") || t.includes("news") || t.includes("dernier") || t.includes("aujourd");
+}
+
+/** Heuristique avant LLM : économise un appel quand l'intention est évidente. */
+function heuristicIntent(lastUser: string): IntentAnalysis | null {
+  const t = ` ${lastUser.toLowerCase()} `;
+  const words = lastUser.trim().split(/\s+/).length;
+  const hasRealtime = REALTIME_KEYWORDS.some((k) => t.includes(k));
+  const hasCode = CODE_KEYWORDS.some((k) => t.includes(k));
+
+  // Court message sans verbe de création/erreur et sans question → chat direct.
+  if (words <= 3 && !hasCode && !lastUser.includes("?")) {
+    return { intent: "chat", needs_realtime: false, search_queries: [], goal: lastUser.slice(0, 120) };
+  }
+  // Mot-clé temps réel évident → recherche sans planner.
+  if (hasRealtime) {
+    return {
+      intent: hasCode ? "code" : "search",
+      needs_realtime: true,
+      search_queries: [lastUser.trim().slice(0, 120)],
+      goal: lastUser.slice(0, 120),
+    };
+  }
+  return null; // → appelle le planner
+}
+
+function coercePlanner(parsed: Record<string, unknown> | null): IntentAnalysis | null {
+  if (!parsed) return null;
+  const intents = ["chat", "code", "problem", "search", "clarify"];
+  const rawIntent = typeof parsed.intent === "string" ? parsed.intent : "chat";
+  const queries = Array.isArray(parsed.search_queries)
+    ? parsed.search_queries.filter((q): q is string => typeof q === "string" && q.trim().length > 0).slice(0, 2)
+    : [];
+  return {
+    intent: (intents.includes(rawIntent) ? rawIntent : "chat") as IntentAnalysis["intent"],
+    needs_realtime: parsed.needs_realtime === true || queries.length > 0,
+    search_queries: queries,
+    goal: typeof parsed.goal === "string" ? parsed.goal.slice(0, 200) : "",
+  };
+}
+
+async function runPlanner(messages: LLMMessage[], model: string | undefined): Promise<IntentAnalysis> {
+  const defaultResult: IntentAnalysis = { intent: "chat", needs_realtime: false, search_queries: [], goal: "" };
+  const plannerMessages = messages.slice(-3);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await chatLLM({
+        messages: plannerMessages,
+        system:
+          attempt === 0
+            ? PLANNER_SYSTEM
+            : `${PLANNER_SYSTEM}\nTon retour précédent était invalide. Retourne UNIQUEMENT le JSON demandé.`,
+        model,
+        maxTokens: 200,
+      });
+      const first = res.content.indexOf("{");
+      const last = res.content.lastIndexOf("}");
+      if (first === -1 || last <= first) continue;
+      const parsed = JSON.parse(res.content.slice(first, last + 1)) as Record<string, unknown>;
+      const coerced = coercePlanner(parsed);
+      if (coerced) return coerced;
+    } catch {
+      /* endpoint suivant / défaut */
+    }
+  }
+  return defaultResult;
+}
+
 /* --------------------------- Route handlers --------------------------- */
 
 export async function GET() {
@@ -134,8 +265,47 @@ export async function POST(request: NextRequest) {
   const model = typeof body.model === "string" && body.model.trim() ? body.model.trim() : undefined;
 
   try {
-    /* --- Appel principal --- */
-    let result = await chatLLM({ messages, system: SYSTEM_PROMPT, model, maxTokens: 8192 });
+    /* --- 1) Compréhension : heuristique puis planner --- */
+    const lastUser = [...messages].reverse().find((m) => m.role === "user");
+    let analysis = lastUser ? heuristicIntent(lastUser.content) : null;
+    if (!analysis) {
+      analysis = await runPlanner(messages, model);
+    }
+
+    /* --- 2) Recherche temps réel si nécessaire --- */
+    let system = SYSTEM_PROMPT;
+    let realtimeSources: Array<{ title: string; url: string }> = [];
+    if (analysis.needs_realtime && analysis.search_queries.length > 0) {
+      try {
+        const news = isNewsQuery(analysis.search_queries.join(" ")) || isNewsQuery(lastUser?.content ?? "");
+        const searchOutcomes = await Promise.all(
+          analysis.search_queries.slice(0, 2).map((q) =>
+            searchWeb(q, { news, max: 5 }).catch(() => [])
+          )
+        );
+        const seen = new Set<string>();
+        const all: Array<{ title: string; url: string; snippet: string; source: string; date?: string }> = [];
+        for (const results of searchOutcomes) {
+          for (const r of results) {
+            if (seen.has(r.url)) continue;
+            seen.add(r.url);
+            all.push(r);
+          }
+        }
+        if (all.length > 0) {
+          realtimeSources = all.slice(0, 8).map((r) => ({ title: r.title, url: r.url }));
+          system += `\n\nCONTEXTE TEMPS RÉEL (résultats de recherche web d'aujourd'hui) :\n\n${formatSearchContext(all.slice(0, 8))}\n\nUtilise ces résultats dans ta réponse quand ils sont pertinents et cite les sources avec la forme exacte [1](url), [2](url) — les numéros correspondent aux résultats ci-dessus.`;
+        }
+      } catch {
+        /* recherche indisponible → réponse sans contexte */
+      }
+    }
+
+    /* --- 3) Adapte la consigne à l'intent --- */
+    system += `\n\nIntention détectée : ${analysis.intent}${analysis.goal ? ` — besoin : ${analysis.goal}` : ""}. Adapte ta réponse : chat → direct ; problem → diagnostic + solution immédiate ; code → artefact ; clarify → UNE question précise de clarification quand le besoin est vraiment ambigu, sinon réponds directement.`;
+
+    /* --- 4) Appel principal --- */
+    let result = await chatLLM({ messages, system, model, maxTokens: 8192 });
     let artifact = coerceArtifact(parseArtifactJson(extractArtifactBlock(result.content) ?? ""));
 
     /* --- Retry si le bloc artifact est présent mais invalide --- */
@@ -150,7 +320,7 @@ export async function POST(request: NextRequest) {
               "Ton bloc nocturna-artifact était invalide (JSON cassé). Retourne UNIQUEMENT le bloc artifact corrigé :\n```nocturna-artifact\n{\"name\":\"slug\",\"entry\":\"index.html\",\"files\":[{\"path\":\"index.html\",\"content\":\"...\"}]}\n```",
           },
         ],
-        system: SYSTEM_PROMPT,
+        system,
         model,
         maxTokens: 8192,
       });
@@ -194,6 +364,12 @@ export async function POST(request: NextRequest) {
       provider: result.provider,
       model: result.model,
       durationMs,
+      intent: analysis.intent,
+      goal: analysis.goal,
+      realtime: {
+        used: realtimeSources.length > 0,
+        sources: realtimeSources,
+      },
     });
   } catch (err) {
     const message = (err as Error).message || "Erreur inconnue.";

@@ -16,6 +16,9 @@ export interface SessionMessage {
   artifact?: SessionArtifact | null;
   provider?: string;
   model?: string;
+  intent?: string;
+  sources?: Array<{ title: string; url: string }>;
+  durationMs?: number;
 }
 
 export interface ChatSession {
@@ -194,7 +197,13 @@ export function useChatSessions() {
 
   /** Ajoute la réponse assistant à la session active ; met à jour la dernière artifact. */
   const appendAssistant = useCallback(
-    (reply: string, artifact: SessionArtifact | null, provider?: string, model?: string) => {
+    (
+      reply: string,
+      artifact: SessionArtifact | null,
+      provider?: string,
+      model?: string,
+      meta?: { intent?: string; sources?: Array<{ title: string; url: string }>; durationMs?: number }
+    ) => {
       const current = activeIdRef.current;
       if (!current) return;
       setSessions((prev) =>
@@ -206,7 +215,16 @@ export function useChatSessions() {
                   updatedAt: Date.now(),
                   messages: truncateMessages([
                     ...s.messages,
-                    { role: "assistant" as const, content: reply, artifact, provider, model },
+                    {
+                      role: "assistant" as const,
+                      content: reply,
+                      artifact,
+                      provider,
+                      model,
+                      intent: meta?.intent,
+                      sources: meta?.sources,
+                      durationMs: meta?.durationMs,
+                    },
                   ]),
                   artifact: artifact ?? s.artifact ?? null,
                 }
