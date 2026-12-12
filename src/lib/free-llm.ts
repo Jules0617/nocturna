@@ -35,6 +35,16 @@ export interface ChatParams {
   system?: string;
   model?: string;
   maxTokens?: number;
+  /** Pièces jointes (base64) — vision images/PDF supportée par delfa-gemini-v3 uniquement. */
+  attachments?: ChatAttachment[];
+}
+
+export interface ChatAttachment {
+  name: string;
+  mime: string;
+  /** Contenu en base64. */
+  data: string;
+  size: number;
 }
 
 const DELFA_BASE = "https://delfaapi.vercel.app";
@@ -84,12 +94,69 @@ async function postJson(url: string, body: unknown, provider: string, headers: R
 }
 
 /* ------------------------------------------------------------------ */
+/* Pièces jointes                                                      */
+/* ------------------------------------------------------------------ */
+
+const MAX_TEXT_ATTACHMENT_CHARS = 200_000;
+
+function isTextMime(mime: string): boolean {
+  return (
+    mime.startsWith("text/") ||
+    ["application/json", "application/javascript", "application/xml"].includes(mime)
+  );
+}
+
+function isVisualMime(mime: string): boolean {
+  return mime.startsWith("image/") || mime === "application/pdf";
+}
+
+/** Parts Gemini pour les attachments : inline_data pour images/PDF, texte décodé sinon. */
+function buildAttachmentParts(attachments?: ChatAttachment[]): Array<Record<string, unknown>> {
+  const parts: Array<Record<string, unknown>> = [];
+  for (const a of attachments ?? []) {
+    if (isVisualMime(a.mime)) {
+      parts.push({ inline_data: { mime_type: a.mime, data: a.data } });
+    } else if (isTextMime(a.mime)) {
+      const decoded = Buffer.from(a.data, "base64").toString("utf8").slice(0, MAX_TEXT_ATTACHMENT_CHARS);
+      parts.push({ text: `\n\n[FICHIER ${a.name}]\n${decoded}` });
+    } else {
+      parts.push({ text: `\n\n[Fichier joint: ${a.name} (${a.mime})]` });
+    }
+  }
+  return parts;
+}
+
+/** Injection texte des attachments pour les providers non-Gemini. */
+function appendAttachmentsToText(
+  messages: LLMMessage[],
+  attachments?: ChatAttachment[]
+): LLMMessage[] {
+  const parts = attachments && attachments.length > 0 ? buildAttachmentParts(attachments) : [];
+  if (parts.length === 0) return messages;
+  const out = [...messages];
+  if (out.length > 0 && out[out.length - 1].role === "user") {
+    const last = { ...out[out.length - 1] };
+    const texts = parts
+      .map((p) => (typeof p.text === "string" ? p.text : "\n\n[fichier joint non analysable par ce modèle]"))
+      .join("");
+    last.content += texts;
+    out[out.length - 1] = last;
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
 /* Conversion de l'historique                                          */
 /* ------------------------------------------------------------------ */
 
+interface GeminiPart {
+  text?: string;
+  inline_data?: { mime_type: string; data: string };
+}
+
 interface GeminiContent {
   role: "user" | "model";
-  parts: Array<{ text: string }>;
+  parts: GeminiPart[];
 }
 
 /** Historique → format natif Gemini (role user/model, parts [{text}]). */
@@ -135,7 +202,14 @@ function geminiText(data: Record<string, unknown>): string {
 }
 
 async function delfaGeminiV3(params: ChatParams): Promise<LLMResult> {
-  const body: Record<string, unknown> = { contents: toGeminiContents(params.messages) };
+  const contents = toGeminiContents(params.messages);
+  // Vision : les attachments vont dans le DERNIER message user (inline_data).
+  const attachParts = buildAttachmentParts(params.attachments);
+  if (attachParts.length > 0 && contents.length > 0) {
+    const last = contents[contents.length - 1];
+    last.parts = [...last.parts, ...attachParts];
+  }
+  const body: Record<string, unknown> = { contents };
   if (params.system) {
     body.systemInstruction = { parts: [{ text: params.system }] };
   }
@@ -145,7 +219,11 @@ async function delfaGeminiV3(params: ChatParams): Promise<LLMResult> {
 }
 
 async function delfaGemini(params: ChatParams): Promise<LLMResult> {
-  const data = await postJson(`${DELFA_BASE}/api/ai/gemini`, { prompt: toFlatPrompt(params.system, params.messages) }, "delfa-gemini");
+  const data = await postJson(
+    `${DELFA_BASE}/api/ai/gemini`,
+    { prompt: toFlatPrompt(params.system, appendAttachmentsToText(params.messages, params.attachments)) },
+    "delfa-gemini"
+  );
   const result = data.result as Record<string, unknown> | undefined;
   const answer = typeof result?.answer === "string" ? result.answer : null;
   if (!answer) throw new Error("Réponse Delfa Gemini sans answer.");
@@ -153,7 +231,11 @@ async function delfaGemini(params: ChatParams): Promise<LLMResult> {
 }
 
 async function delfaDeepseekV4(params: ChatParams): Promise<LLMResult> {
-  const data = await postJson(`${DELFA_BASE}/api/ai/deepseek/v4`, { message: toFlatPrompt(params.system, params.messages) }, "delfa-deepseek-v4");
+  const data = await postJson(
+    `${DELFA_BASE}/api/ai/deepseek/v4`,
+    { message: toFlatPrompt(params.system, appendAttachmentsToText(params.messages, params.attachments)) },
+    "delfa-deepseek-v4"
+  );
   const result = data.result as Record<string, unknown> | undefined;
   const content = typeof result?.content === "string" ? result.content : null;
   if (!content) throw new Error("Réponse Delfa DeepSeek sans content.");
@@ -165,7 +247,7 @@ async function pollinationsChat(params: ChatParams): Promise<LLMResult> {
     "https://text.pollinations.ai/openai",
     {
       model: "openai-fast",
-      messages: toOpenAIMessages(params.system, params.messages),
+      messages: toOpenAIMessages(params.system, appendAttachmentsToText(params.messages, params.attachments)),
       max_tokens: params.maxTokens ?? 8192,
     },
     "pollinations"
@@ -185,7 +267,7 @@ async function openRouterChat(params: ChatParams): Promise<LLMResult> {
     : "openrouter/free";
   const data = await postJson(
     "https://openrouter.ai/api/v1/chat/completions",
-    { model, messages: toOpenAIMessages(params.system, params.messages), max_tokens: params.maxTokens ?? 8192 },
+    { model, messages: toOpenAIMessages(params.system, appendAttachmentsToText(params.messages, params.attachments)), max_tokens: params.maxTokens ?? 8192 },
     "openrouter",
     { Authorization: `Bearer ${key}` }
   );
@@ -207,7 +289,7 @@ async function customChat(params: ChatParams): Promise<LLMResult> {
       : process.env.LLM_MODEL || "gpt-4o-mini";
   const data = await postJson(
     `${base}/chat/completions`,
-    { model, messages: toOpenAIMessages(params.system, params.messages), max_tokens: params.maxTokens ?? 8192 },
+    { model, messages: toOpenAIMessages(params.system, appendAttachmentsToText(params.messages, params.attachments)), max_tokens: params.maxTokens ?? 8192 },
     "custom",
     { Authorization: `Bearer ${key}` }
   );

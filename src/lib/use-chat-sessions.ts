@@ -19,6 +19,10 @@ export interface SessionMessage {
   intent?: string;
   sources?: Array<{ title: string; url: string }>;
   durationMs?: number;
+  /** Métadonnées des fichiers joints (jamais le contenu base64). */
+  attachments?: Array<{ name: string; mime: string; size: number }>;
+  /** Image générée (dataURI ~30-100 Ko, persistable). */
+  image?: { data: string; prompt: string };
 }
 
 export interface ChatSession {
@@ -202,7 +206,12 @@ export function useChatSessions() {
       artifact: SessionArtifact | null,
       provider?: string,
       model?: string,
-      meta?: { intent?: string; sources?: Array<{ title: string; url: string }>; durationMs?: number }
+      meta?: {
+        intent?: string;
+        sources?: Array<{ title: string; url: string }>;
+        durationMs?: number;
+        image?: { data: string; prompt: string };
+      }
     ) => {
       const current = activeIdRef.current;
       if (!current) return;
@@ -224,12 +233,58 @@ export function useChatSessions() {
                       intent: meta?.intent,
                       sources: meta?.sources,
                       durationMs: meta?.durationMs,
+                      image: meta?.image,
                     },
                   ]),
                   artifact: artifact ?? s.artifact ?? null,
                 }
               : s
           )
+        )
+      );
+    },
+    []
+  );
+
+  /** Remplace la dernière réponse assistant (bouton Régénérer). */
+  const replaceLastAssistant = useCallback(
+    (
+      reply: string,
+      artifact: SessionArtifact | null,
+      provider?: string,
+      model?: string,
+      meta?: {
+        intent?: string;
+        sources?: Array<{ title: string; url: string }>;
+        durationMs?: number;
+        image?: { data: string; prompt: string };
+      }
+    ) => {
+      const current = activeIdRef.current;
+      if (!current) return;
+      setSessions((prev) =>
+        capSessions(
+          prev.map((s) => {
+            if (s.id !== current) return s;
+            const messages = [...s.messages];
+            for (let i = messages.length - 1; i >= 0; i--) {
+              if (messages[i].role === "assistant") {
+                messages[i] = {
+                  ...messages[i],
+                  content: reply,
+                  artifact,
+                  provider,
+                  model,
+                  intent: meta?.intent,
+                  sources: meta?.sources,
+                  durationMs: meta?.durationMs,
+                  image: meta?.image,
+                };
+                break;
+              }
+            }
+            return { ...s, updatedAt: Date.now(), messages, artifact: artifact ?? s.artifact ?? null };
+          })
         )
       );
     },
@@ -302,6 +357,7 @@ export function useChatSessions() {
     newSession,
     sendMessage,
     appendAssistant,
+    replaceLastAssistant,
     updateLastAssistant,
     deleteSession,
     renameSession,

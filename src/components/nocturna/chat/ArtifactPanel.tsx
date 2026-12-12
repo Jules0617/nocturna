@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
-import { Code2, Download, Eye, Package, RefreshCw, X } from "lucide-react";
+import { useCallback, useMemo, useRef, useState } from "react";
+import { Code2, Download, Eye, Package, Printer, RefreshCw, X } from "lucide-react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { buildPreviewDoc, type ResultFile } from "@/components/nocturna/MissionResult";
 
@@ -33,6 +33,7 @@ export default function ArtifactPanel({
 }: ArtifactPanelProps) {
   const [activeFile, setActiveFile] = useState<string>(artifact.entry);
   const [copied, setCopied] = useState(false);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
 
   const files: ResultFile[] = useMemo(
     () => artifact.files.map((f) => ({ path: f.path, content: f.content, size: f.content.length })),
@@ -83,6 +84,15 @@ export default function ArtifactPanel({
     }
   }, [activeContent]);
 
+  /** Impression / enregistrement en PDF via l'iframe de l'aperçu. */
+  const handlePrint = useCallback(() => {
+    const win = iframeRef.current?.contentWindow;
+    if (win) {
+      win.focus();
+      win.print();
+    }
+  }, []);
+
   const isEntryHtml = artifact.entry.toLowerCase().endsWith(".html");
   const displayName = version > 1 ? `${artifact.name} (v${version})` : artifact.name;
 
@@ -103,6 +113,17 @@ export default function ArtifactPanel({
           <span className="truncate font-mono text-[13px] text-[#e6edf3]">{displayName}</span>
         </div>
         <div className="flex shrink-0 items-center gap-1">
+          {isEntryHtml && previewDoc && (
+            <button
+              type="button"
+              onClick={handlePrint}
+              aria-label="Imprimer / Enregistrer en PDF"
+              title="Imprimer / Enregistrer en PDF"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#30363d] text-[#8b949e] transition-all duration-150 hover:-translate-y-[1px] hover:border-[#7c6cff]/60 hover:text-[#e6edf3]"
+            >
+              <Printer className="h-3.5 w-3.5" aria-hidden />
+            </button>
+          )}
           <button
             type="button"
             onClick={onImprove}
@@ -153,9 +174,10 @@ export default function ArtifactPanel({
           <TabsContent value="preview" className="min-h-0 flex-1 px-4 pb-4 pt-3">
             {previewDoc ? (
               <iframe
+                ref={iframeRef}
                 title={`Aperçu de ${artifact.name}`}
                 srcDoc={previewDoc}
-                sandbox="allow-scripts allow-forms allow-popups"
+                sandbox="allow-scripts allow-forms allow-popups allow-modals"
                 className="h-full min-h-[400px] w-full rounded-2xl border border-[#30363d] bg-white"
               />
             ) : (
