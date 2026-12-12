@@ -1,16 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 import fs from "fs";
-import path from "path";
 import { WORKSPACE_DIR, slugify } from "@/lib/nocturna-server";
 import { chatLLM, listModels, type LLMMessage } from "@/lib/free-llm";
+import {
+  safeRelPath,
+  resolveTargetDir,
+  writeProjectFiles,
+  appendAgentLog,
+} from "@/lib/workspace";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
 
 const MAX_MISSION_CHARS = 2000;
 const MAX_FILES = 8;
-const MAX_FILE_BYTES = 300 * 1024;
-const MAX_DEPTH = 3;
 
 interface GeneratedFile {
   path: string;
@@ -95,7 +98,6 @@ async function generateProject(
   fallbackSlug: string
 ): Promise<{ project: GeneratedProject; provider: string; model: string }> {
   const baseMessages: LLMMessage[] = [
-    { role: "system", content: SYSTEM_PROMPT },
     {
       role: "user",
       content: improve
@@ -109,19 +111,22 @@ async function generateProject(
 
   /* --- Voie 1 : JSON complet en une seule réponse (+ 1 retry) --- */
   for (let attempt = 0; attempt < 2; attempt++) {
-    const gen = await chatLLM(
-      attempt === 0
-        ? baseMessages
-        : [
-            ...baseMessages,
-            {
-              role: "user",
-              content:
-                "Ton retour n'était pas un JSON valide. Retourne UNIQUEMENT le JSON, sans texte ni fences markdown. Code compact.",
-            },
-          ],
-      { model, maxTokens: 8192, temperature: attempt === 0 ? 0.7 : 0.4 }
-    );
+    const gen = await chatLLM({
+      messages:
+        attempt === 0
+          ? baseMessages
+          : [
+              ...baseMessages,
+              {
+                role: "user",
+                content:
+                  "Ton retour n'était pas un JSON valide. Retourne UNIQUEMENT le JSON, sans texte ni fences markdown. Code compact.",
+              },
+            ],
+      model,
+      maxTokens: 8192,
+      system: SYSTEM_PROMPT,
+    });
     provider = gen.provider;
     usedModel = gen.model;
 
@@ -129,24 +134,21 @@ async function generateProject(
     if (candidate) {
       try {
         const parsed = coerceProject(JSON.parse(candidate), fallbackSlug);
-        if (parsed && gen.truncated !== true) return { project: parsed, provider, model: usedModel };
-        // Même parseable : si tronqué, le JSON est incomplet → on retente via fallback.
-        if (parsed && !gen.truncated) return { project: parsed, provider, model: usedModel };
+        if (parsed) return { project: parsed, provider, model: usedModel };
       } catch {
         /* on continue */
       }
     }
-    if (!gen.truncated) break; // réponse complète mais inexploitable → le retry JSON ne suffira pas toujours
+    if (!gen.content) break; // réponse vide → le retry JSON ne suffira pas toujours
   }
 
   /* --- Voie 2 (fallback) : planification puis génération fichier par fichier --- */
-  const meta = await chatLLM(
-    [
-      { role: "system", content: META_PROMPT },
-      { role: "user", content: mission },
-    ],
-    { model, maxTokens: 1024, temperature: 0.5 }
-  );
+  const meta = await chatLLM({
+    messages: [{ role: "user", content: mission }],
+    system: META_PROMPT,
+    model,
+    maxTokens: 1024,
+  });
   provider = meta.provider;
   usedModel = meta.model;
 
@@ -181,16 +183,17 @@ async function generateProject(
 
   const files: GeneratedFile[] = [];
   for (const item of plan) {
-    const fileGen = await chatLLM(
-      [
-        { role: "system", content: FILE_PROMPT },
+    const fileGen = await chatLLM({
+      messages: [
         {
           role: "user",
           content: `Mission : ${mission}\nProjet : ${name}\nFichier à écrire : ${item.path}\nRôle : ${item.role}\n\nÉcris UNIQUEMENT le contenu brut complet de ce fichier.`,
         },
       ],
-      { model, maxTokens: 8192, temperature: 0.7 }
-    );
+      system: FILE_PROMPT,
+      model,
+      maxTokens: 8192,
+    });
     const content = cleanRawCode(fileGen.content);
     if (content) files.push({ path: item.path, content });
   }
@@ -239,69 +242,11 @@ function coerceProject(parsed: unknown, fallbackSlug: string): GeneratedProject 
   return { name: slugify(name), description: description.slice(0, 300), entry, files };
 }
 
-/* --------------------------- Écriture fichiers --------------------------- */
-
-/** Sanitise un chemin relatif : pas de "..", pas d'absolu, max 3 niveaux. */
-function safeRelPath(rawPath: string): string | null {
-  const normalized = rawPath.replace(/\\/g, "/").replace(/^\/+/, "").trim();
-  if (!normalized || normalized.includes("\0") || normalized.includes("..")) return null;
-  const segments = normalized.split("/").filter((s) => s && s !== "." && s !== "..");
-  if (segments.length === 0 || segments.length > MAX_DEPTH) return null;
-  for (const seg of segments) {
-    if (!/^[A-Za-z0-9._-]+$/.test(seg)) return null;
-  }
-  return segments.join("/");
-}
-
-/** Trouve un nom de dossier libre : name, name_2, name_3... */
-function resolveTargetDir(baseName: string): { dir: string; name: string } {
-  let candidate = baseName;
-  let counter = 2;
-  let dir = path.join(WORKSPACE_DIR, baseName);
-  while (fs.existsSync(dir)) {
-    candidate = `${baseName}_${counter}`;
-    dir = path.join(WORKSPACE_DIR, candidate);
-    counter++;
-  }
-  return { dir, name: candidate };
-}
-
-function writeProjectFiles(projectDir: string, files: GeneratedFile[]): number {
-  let written = 0;
-  for (const file of files) {
-    const rel = safeRelPath(file.path);
-    if (!rel) continue;
-    const content =
-      file.content.length > MAX_FILE_BYTES ? file.content.slice(0, MAX_FILE_BYTES) : file.content;
-    const abs = path.resolve(projectDir, rel);
-    if (!abs.startsWith(path.resolve(projectDir) + path.sep)) continue;
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, content, "utf8");
-    written++;
-  }
-  return written;
-}
-
 /** Incrémente la version d'un nom de projet : cafe_parisien → cafe_parisien_v2 → _v3... */
 function nextVersionName(prevName: string): string {
   const m = prevName.match(/^(.*)_v(\d+)$/);
   if (m) return `${m[1]}_v${parseInt(m[2], 10) + 1}`;
   return `${prevName}_v2`;
-}
-
-/* --------------------------- Log JSONL --------------------------- */
-
-function appendAgentLog(entry: Record<string, unknown>): void {
-  try {
-    fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
-    fs.appendFileSync(
-      path.join(WORKSPACE_DIR, "_agent_log.jsonl"),
-      JSON.stringify(entry) + "\n",
-      "utf8"
-    );
-  } catch {
-    /* best-effort, silencieux */
-  }
 }
 
 /* --------------------------- Route handlers --------------------------- */
@@ -413,20 +358,18 @@ export async function POST(request: NextRequest) {
           .map((f) => `--- ${f.path} ---\n${f.content.slice(0, 8000)}`)
           .join("\n\n");
 
-        const review = await chatLLM(
-          [
-            {
-              role: "system",
-              content:
-                'Tu es un reviewer de code senior. On te donne les fichiers d\'un projet. Corrige les bugs, améliore le design, la lisibilité et la performance. Réponds UNIQUEMENT avec un JSON valide : {"files": [{"path": "...", "content": "..."}]} contenant UNIQUEMENT les fichiers que tu modifies ou ajoutes, avec le contenu COMPLET de chaque fichier modifié.',
-            },
+        const review = await chatLLM({
+          messages: [
             {
               role: "user",
               content: `Mission : ${mission}\n\nFichiers actuels :\n\n${filesSummary}`,
             },
           ],
-          { model, maxTokens: 8192, temperature: 0.5 }
-        );
+          system:
+            'Tu es un reviewer de code senior. On te donne les fichiers d\'un projet. Corrige les bugs, améliore le design, la lisibilité et la performance. Réponds UNIQUEMENT avec un JSON valide : {"files": [{"path": "...", "content": "..."}]} contenant UNIQUEMENT les fichiers que tu modifies ou ajoutes, avec le contenu COMPLET de chaque fichier modifié.',
+          model,
+          maxTokens: 8192,
+        });
 
         const reviewCandidate = extractJson(review.content);
         if (reviewCandidate) {
@@ -477,7 +420,7 @@ export async function POST(request: NextRequest) {
     const previewable = parsed.entry.toLowerCase().endsWith(".html");
     const durationMs = Date.now() - started;
 
-    appendAgentLog({
+    appendAgentLog("_agent_log.jsonl", {
       ts: new Date().toISOString(),
       mission: mission.slice(0, 200),
       name: finalName,
@@ -501,7 +444,7 @@ export async function POST(request: NextRequest) {
     });
   } catch (err) {
     const message = (err as Error).message || "Erreur inconnue.";
-    appendAgentLog({
+    appendAgentLog("_agent_log.jsonl", {
       ts: new Date().toISOString(),
       mission: mission.slice(0, 200),
       name: fallbackSlug,

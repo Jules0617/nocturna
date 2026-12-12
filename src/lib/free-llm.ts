@@ -3,14 +3,17 @@
  *
  * ⚠️ Runtime nodejs uniquement — ne jamais importer ce module côté client.
  *
- * Ordre de priorité :
- *   1. Pollinations (défaut, SANS clé API) — endpoint vérifié fonctionnel.
- *   2. OpenRouter (optionnel, si OPENROUTER_API_KEY).
- *   3. Endpoint générique OpenAI-compatible (optionnel, si LLM_BASE_URL + LLM_API_KEY).
+ * Ordre de priorité (tous SANS clé API) :
+ *   1. Delfa Gemini v3  (https://delfaapi.vercel.app/api/ai/gemini-v3 — natif Gemini, multi-tours)
+ *   2. Delfa Gemini     (https://delfaapi.vercel.app/api/ai/gemini)
+ *   3. Delfa DeepSeek V4 (https://delfaapi.vercel.app/api/ai/deepseek/v4)
+ *   4. Pollinations      (https://text.pollinations.ai/openai — OpenAI-compatible)
+ *   5. OpenRouter        (si OPENROUTER_API_KEY)
+ *   6. Endpoint générique (si LLM_BASE_URL + LLM_API_KEY)
  */
 
 export interface LLMMessage {
-  role: "system" | "user" | "assistant";
+  role: "user" | "assistant";
   content: string;
 }
 
@@ -18,7 +21,6 @@ export interface LLMResult {
   content: string;
   provider: string;
   model: string;
-  truncated: boolean;
 }
 
 export interface LLMModelInfo {
@@ -28,251 +30,273 @@ export interface LLMModelInfo {
   available: boolean;
 }
 
-export interface ChatOpts {
+export interface ChatParams {
+  messages: LLMMessage[];
+  system?: string;
   model?: string;
   maxTokens?: number;
-  temperature?: number;
 }
 
-const POLLINATIONS_URL = "https://text.pollinations.ai/openai";
-const POLLINATIONS_MODEL = "openai-fast";
-const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
-const REQUEST_TIMEOUT_MS = 180_000;
-const RETRY_COUNT = 4;
-const RETRY_BACKOFF_MS = 3_000;
-const MAX_RATE_LIMIT_WAIT_MS = 50_000;
+const DELFA_BASE = "https://delfaapi.vercel.app";
+const REQUEST_TIMEOUT_MS = 280_000; // le codage peut prendre 2-5 min
+const RETRIES_PER_ENDPOINT = 1;
+const RETRY_DELAY_MS = 1_500;
 
 class LLMError extends Error {
   constructor(
     message: string,
     readonly provider: string,
-    readonly status?: number,
-    readonly retryable = false,
-    readonly suggestedWaitMs = 0
+    readonly retryable = false
   ) {
     super(message);
     this.name = "LLMError";
   }
 }
 
-/** Détecte une erreur de rate-limit (429, ou 402 FREE_LIMIT chez Pollinations). */
-function parseRateLimit(status: number, bodyText: string): { retryable: boolean; waitMs: number } | null {
-  if (status !== 429 && !(status === 402 && bodyText.includes("FREE_LIMIT"))) return null;
-  // Extrait "Retry after 40s" si présent.
-  const m = bodyText.match(/retry\s+after\s+(\d+)s/i);
-  const waitMs = m ? (parseInt(m[1], 10) + 3) * 1000 : RETRY_BACKOFF_MS;
-  return { retryable: true, waitMs: Math.min(waitMs, MAX_RATE_LIMIT_WAIT_MS) };
+/** POST JSON avec timeout (AbortController) — retourne le body décodé. */
+async function postJson(url: string, body: unknown, provider: string, headers: Record<string, string> = {}): Promise<Record<string, unknown>> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    if (res.status === 429 || res.status >= 500) {
+      throw new LLMError(`HTTP ${res.status} du provider ${provider}`, provider, true);
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new LLMError(
+        `HTTP ${res.status} du provider ${provider} : ${text.slice(0, 200)}`,
+        provider
+      );
+    }
+    return (await res.json()) as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof LLMError) throw err;
+    throw new LLMError(`Erreur réseau vers ${provider} : ${(err as Error).message}`, provider, true);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-/** POST OpenAI-compatible générique avec timeout + retry sur 429/5xx. */
-async function fetchChatCompletion(params: {
-  url: string;
-  headers: Record<string, string>;
-  body: Record<string, unknown>;
-  provider: string;
-}): Promise<Record<string, unknown>> {
-  const { url, headers, body, provider } = params;
+/* ------------------------------------------------------------------ */
+/* Conversion de l'historique                                          */
+/* ------------------------------------------------------------------ */
 
-  let lastError: LLMError | null = null;
-  for (let attempt = 1; attempt <= RETRY_COUNT; attempt++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    try {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...headers },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-
-      const bodyText = res.ok ? "" : await res.text().catch(() => "");
-      const rateLimit = res.ok ? null : parseRateLimit(res.status, bodyText);
-
-      if (res.status === 429 || res.status >= 500 || rateLimit) {
-        lastError = new LLMError(
-          `HTTP ${res.status} du provider ${provider}${rateLimit ? " (rate-limit)" : ""} : ${bodyText.slice(0, 200)}`,
-          provider,
-          res.status,
-          true,
-          rateLimit?.waitMs ?? 0
-        );
-      } else if (!res.ok) {
-        throw new LLMError(
-          `HTTP ${res.status} du provider ${provider} : ${bodyText.slice(0, 200)}`,
-          provider,
-          res.status
-        );
-      } else {
-        const data = (await res.json()) as Record<string, unknown>;
-        const choices = data.choices as Array<Record<string, unknown>> | undefined;
-        const message = choices?.[0]?.message as Record<string, unknown> | undefined;
-        const content = typeof message?.content === "string" ? message.content : null;
-        if (!content) {
-          throw new LLMError(`Réponse sans contenu du provider ${provider}`, provider);
-        }
-        return data;
-      }
-    } catch (err) {
-      if (err instanceof LLMError && !err.retryable) throw err;
-      lastError =
-        err instanceof LLMError
-          ? err
-          : new LLMError(
-              `Erreur réseau vers ${provider} : ${(err as Error).message}`,
-              provider,
-              undefined,
-              true
-            );
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if (attempt < RETRY_COUNT) {
-      const wait = Math.max(RETRY_BACKOFF_MS * attempt, lastError?.suggestedWaitMs ?? 0);
-      await new Promise((r) => setTimeout(r, wait));
-    }
-  }
-  throw lastError ?? new LLMError(`Provider ${provider} indisponible`, provider);
+interface GeminiContent {
+  role: "user" | "model";
+  parts: Array<{ text: string }>;
 }
 
-function extractContent(data: Record<string, unknown>): { content: string; truncated: boolean } {
-  const choices = data.choices as Array<Record<string, unknown>> | undefined;
-  const message = choices?.[0]?.message as Record<string, unknown> | undefined;
-  const finish = choices?.[0]?.finish_reason;
-  if (typeof message?.content === "string") {
-    return { content: message.content, truncated: finish === "length" };
+/** Historique → format natif Gemini (role user/model, parts [{text}]). */
+function toGeminiContents(messages: LLMMessage[]): GeminiContent[] {
+  return messages.map((m) => ({
+    role: m.role === "assistant" ? ("model" as const) : ("user" as const),
+    parts: [{ text: m.content }],
+  }));
+}
+
+/** system + historique → prompt texte unique (endpoints 1-tour). */
+function toFlatPrompt(system: string | undefined, messages: LLMMessage[]): string {
+  const parts: string[] = [];
+  if (system) parts.push(system);
+  for (const m of messages) {
+    parts.push(m.role === "user" ? `Utilisateur : ${m.content}` : `Assistant : ${m.content}`);
   }
-  throw new Error("Réponse sans contenu exploitable.");
+  parts.push("Assistant :");
+  return parts.join("\n\n");
+}
+
+function toOpenAIMessages(system: string | undefined, messages: LLMMessage[]) {
+  const out: Array<{ role: string; content: string }> = [];
+  if (system) out.push({ role: "system", content: system });
+  for (const m of messages) out.push({ role: m.role, content: m.content });
+  return out;
 }
 
 /* ------------------------------------------------------------------ */
 /* Providers                                                           */
 /* ------------------------------------------------------------------ */
 
-async function pollinationsChat(messages: LLMMessage[], opts: ChatOpts): Promise<LLMResult> {
-  const data = await fetchChatCompletion({
-    url: POLLINATIONS_URL,
-    headers: {},
-    body: {
-      model: POLLINATIONS_MODEL,
-      messages,
-      max_tokens: opts.maxTokens ?? 8192,
-      ...(typeof opts.temperature === "number" ? { temperature: opts.temperature } : {}),
-    },
-    provider: "pollinations",
-  });
-  const { content, truncated } = extractContent(data);
-  return { content, provider: "pollinations", model: POLLINATIONS_MODEL, truncated };
+function geminiText(data: Record<string, unknown>): string {
+  const candidates = data.candidates as Array<Record<string, unknown>> | undefined;
+  const content = candidates?.[0]?.content as Record<string, unknown> | undefined;
+  const parts = content?.parts as Array<Record<string, unknown>> | undefined;
+  const text = parts
+    ?.map((p) => (typeof p.text === "string" ? p.text : ""))
+    .filter(Boolean)
+    .join("\n");
+  if (!text) throw new Error("Réponse Gemini sans texte.");
+  return text;
 }
 
-async function openRouterChat(messages: LLMMessage[], opts: ChatOpts): Promise<LLMResult> {
+async function delfaGeminiV3(params: ChatParams): Promise<LLMResult> {
+  const body: Record<string, unknown> = { contents: toGeminiContents(params.messages) };
+  if (params.system) {
+    body.systemInstruction = { parts: [{ text: params.system }] };
+  }
+  if (typeof params.maxTokens === "number") body.generationConfig = { maxOutputTokens: params.maxTokens };
+  const data = await postJson(`${DELFA_BASE}/api/ai/gemini-v3`, body, "delfa-gemini-v3");
+  return { content: geminiText(data), provider: "delfa-gemini-v3", model: "gemini-v3" };
+}
+
+async function delfaGemini(params: ChatParams): Promise<LLMResult> {
+  const data = await postJson(`${DELFA_BASE}/api/ai/gemini`, { prompt: toFlatPrompt(params.system, params.messages) }, "delfa-gemini");
+  const result = data.result as Record<string, unknown> | undefined;
+  const answer = typeof result?.answer === "string" ? result.answer : null;
+  if (!answer) throw new Error("Réponse Delfa Gemini sans answer.");
+  return { content: answer, provider: "delfa-gemini", model: "gemini" };
+}
+
+async function delfaDeepseekV4(params: ChatParams): Promise<LLMResult> {
+  const data = await postJson(`${DELFA_BASE}/api/ai/deepseek/v4`, { message: toFlatPrompt(params.system, params.messages) }, "delfa-deepseek-v4");
+  const result = data.result as Record<string, unknown> | undefined;
+  const content = typeof result?.content === "string" ? result.content : null;
+  if (!content) throw new Error("Réponse Delfa DeepSeek sans content.");
+  return { content, provider: "delfa-deepseek-v4", model: "deepseek-v4" };
+}
+
+async function pollinationsChat(params: ChatParams): Promise<LLMResult> {
+  const data = await postJson(
+    "https://text.pollinations.ai/openai",
+    {
+      model: "openai-fast",
+      messages: toOpenAIMessages(params.system, params.messages),
+      max_tokens: params.maxTokens ?? 8192,
+    },
+    "pollinations"
+  );
+  const choices = data.choices as Array<Record<string, unknown>> | undefined;
+  const message = choices?.[0]?.message as Record<string, unknown> | undefined;
+  const content = typeof message?.content === "string" ? message.content : null;
+  if (!content) throw new Error("Réponse Pollinations sans contenu.");
+  return { content, provider: "pollinations", model: "openai-fast" };
+}
+
+async function openRouterChat(params: ChatParams): Promise<LLMResult> {
   const key = process.env.OPENROUTER_API_KEY;
   if (!key) throw new LLMError("OPENROUTER_API_KEY manquante", "openrouter");
-  const model = opts.model?.startsWith("openrouter/") ? opts.model.slice("openrouter/".length) : "openrouter/free";
-  const data = await fetchChatCompletion({
-    url: OPENROUTER_URL,
-    headers: { Authorization: `Bearer ${key}` },
-    body: {
-      model,
-      messages,
-      max_tokens: opts.maxTokens ?? 8192,
-      ...(typeof opts.temperature === "number" ? { temperature: opts.temperature } : {}),
-    },
-    provider: "openrouter",
-  });
-  const { content, truncated } = extractContent(data);
-  return { content, provider: "openrouter", model, truncated };
+  const model = params.model?.startsWith("openrouter/")
+    ? params.model.slice("openrouter/".length)
+    : "openrouter/free";
+  const data = await postJson(
+    "https://openrouter.ai/api/v1/chat/completions",
+    { model, messages: toOpenAIMessages(params.system, params.messages), max_tokens: params.maxTokens ?? 8192 },
+    "openrouter",
+    { Authorization: `Bearer ${key}` }
+  );
+  const choices = data.choices as Array<Record<string, unknown>> | undefined;
+  const message = choices?.[0]?.message as Record<string, unknown> | undefined;
+  const content = typeof message?.content === "string" ? message.content : null;
+  if (!content) throw new Error("Réponse OpenRouter sans contenu.");
+  return { content, provider: "openrouter", model };
 }
 
-async function customChat(messages: LLMMessage[], opts: ChatOpts): Promise<LLMResult> {
+async function customChat(params: ChatParams): Promise<LLMResult> {
   const baseUrl = process.env.LLM_BASE_URL;
   const key = process.env.LLM_API_KEY;
   if (!baseUrl || !key) throw new LLMError("LLM_BASE_URL / LLM_API_KEY manquantes", "custom");
   const base = baseUrl.replace(/\/+$/, "");
-  const model = opts.model && opts.model.startsWith("custom/") ? opts.model.slice("custom/".length) : process.env.LLM_MODEL || "gpt-4o-mini";
-  const data = await fetchChatCompletion({
-    url: `${base}/chat/completions`,
-    headers: { Authorization: `Bearer ${key}` },
-    body: {
-      model,
-      messages,
-      max_tokens: opts.maxTokens ?? 8192,
-      ...(typeof opts.temperature === "number" ? { temperature: opts.temperature } : {}),
-    },
-    provider: "custom",
-  });
-  const { content, truncated } = extractContent(data);
-  return { content, provider: "custom", model, truncated };
+  const model =
+    params.model && params.model.startsWith("custom/")
+      ? params.model.slice("custom/".length)
+      : process.env.LLM_MODEL || "gpt-4o-mini";
+  const data = await postJson(
+    `${base}/chat/completions`,
+    { model, messages: toOpenAIMessages(params.system, params.messages), max_tokens: params.maxTokens ?? 8192 },
+    "custom",
+    { Authorization: `Bearer ${key}` }
+  );
+  const choices = data.choices as Array<Record<string, unknown>> | undefined;
+  const message = choices?.[0]?.message as Record<string, unknown> | undefined;
+  const content = typeof message?.content === "string" ? message.content : null;
+  if (!content) throw new Error("Réponse endpoint personnalisé sans contenu.");
+  return { content, provider: "custom", model };
 }
 
 /* ------------------------------------------------------------------ */
-/* API publique                                                        */
+/* Chaîne de providers                                                 */
 /* ------------------------------------------------------------------ */
 
-type ProviderFn = (messages: LLMMessage[], opts: ChatOpts) => Promise<LLMResult>;
+type ProviderFn = (params: ChatParams) => Promise<LLMResult>;
 
-function providerChain(opts: ChatOpts): Array<{ name: string; fn: ProviderFn }> {
-  const chain: Array<{ name: string; fn: ProviderFn }> = [];
+interface ProviderEntry {
+  name: string;
+  id: string;
+  fn: ProviderFn;
+  available: () => boolean;
+}
 
-  // Si l'utilisateur demande explicitement un provider via opts.model,
-  // on le met en premier, sinon Pollinations reste le défaut.
-  const requested = opts.model ?? "";
-  const entries = [
-    { name: "pollinations", fn: pollinationsChat, configured: true, matches: requested.startsWith("openai") || requested === "" },
-    { name: "openrouter", fn: openRouterChat, configured: !!process.env.OPENROUTER_API_KEY, matches: requested.startsWith("openrouter") },
-    { name: "custom", fn: customChat, configured: !!process.env.LLM_BASE_URL && !!process.env.LLM_API_KEY, matches: requested.startsWith("custom") },
-  ];
+const PROVIDERS: ProviderEntry[] = [
+  { name: "delfa-gemini-v3", id: "delfa-gemini-v3", fn: delfaGeminiV3, available: () => true },
+  { name: "delfa-gemini", id: "delfa-gemini", fn: delfaGemini, available: () => true },
+  { name: "delfa-deepseek-v4", id: "delfa-deepseek-v4", fn: delfaDeepseekV4, available: () => true },
+  { name: "pollinations", id: "pollinations", fn: pollinationsChat, available: () => true },
+  { name: "openrouter", id: "openrouter/free", fn: openRouterChat, available: () => !!process.env.OPENROUTER_API_KEY },
+  {
+    name: "custom",
+    id: "custom/default",
+    fn: customChat,
+    available: () => !!process.env.LLM_BASE_URL && !!process.env.LLM_API_KEY,
+  },
+];
 
-  const configured = entries.filter((e) => e.configured);
-  const selected = configured.filter((e) => e.matches);
-  const rest = configured.filter((e) => !e.matches);
-  for (const e of [...selected, ...rest]) chain.push({ name: e.name, fn: e.fn });
-
-  if (chain.length === 0) chain.push({ name: "pollinations", fn: pollinationsChat });
-  return chain;
+function providerChain(model: string | undefined): ProviderEntry[] {
+  const configured = PROVIDERS.filter((p) => p.available());
+  if (model) {
+    const selected = configured.find(
+      (p) => p.id === model || p.name === model || model.startsWith(`${p.name}/`)
+    );
+    if (selected) {
+      // Le provider demandé d'abord, puis le reste dans l'ordre par défaut.
+      return [selected, ...configured.filter((p) => p !== selected)];
+    }
+  }
+  return configured;
 }
 
 /**
  * Appel LLM avec chaîne de secours : essaie chaque provider configuré dans
- * l'ordre jusqu'à succès. Lève une erreur claire si tous échouent.
+ * l'ordre (1 retry réseau par endpoint) jusqu'à succès. Lève une erreur
+ * claire si tous échouent.
  */
-export async function chatLLM(messages: LLMMessage[], opts: ChatOpts = {}): Promise<LLMResult> {
-  const chain = providerChain(opts);
+export async function chatLLM(params: ChatParams): Promise<LLMResult> {
+  const chain = providerChain(params.model);
+  if (chain.length === 0) {
+    throw new Error("Aucun provider LLM disponible.");
+  }
   const errors: string[] = [];
 
-  for (const { name, fn } of chain) {
-    try {
-      return await fn(messages, opts);
-    } catch (err) {
-      errors.push(`${name}: ${(err as Error).message}`);
+  for (const provider of chain) {
+    for (let attempt = 1; attempt <= 1 + RETRIES_PER_ENDPOINT; attempt++) {
+      try {
+        return await provider.fn(params);
+      } catch (err) {
+        const e = err as LLMError;
+        errors.push(`${provider.name}: ${e.message}`);
+        if (!e.retryable || attempt > RETRIES_PER_ENDPOINT) break;
+        await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
+      }
     }
   }
 
   throw new Error(
-    `Tous les providers LLM ont échoué.\n${errors.join("\n")}\nAucune clé API n'est requise pour le chemin par défaut (Pollinations) — vérifie la connexion réseau.`
+    `Tous les providers LLM ont échoué.\n${errors.join("\n")}\nLes APIs Delfa et Pollinations sont gratuites et sans clé — vérifie la connexion réseau.`
   );
 }
 
-/** Liste des modèles disponibles pour l'UI (chips de sélection). */
+/** Liste des modèles disponibles pour l'UI (chip "Modèle"). */
 export async function listModels(): Promise<LLMModelInfo[]> {
   return [
-    {
-      id: "openai-fast",
-      label: "GPT-6 Luna — gratuit, sans clé",
-      provider: "pollinations",
-      available: true,
-    },
-    {
-      id: "openrouter/free",
-      label: "OpenRouter Free — auto-router (clé requise)",
-      provider: "openrouter",
-      available: !!process.env.OPENROUTER_API_KEY,
-    },
-    {
-      id: "custom/default",
-      label: "Endpoint personnalisé (LLM_BASE_URL)",
-      provider: "custom",
-      available: !!process.env.LLM_BASE_URL && !!process.env.LLM_API_KEY,
-    },
+    { id: "delfa-gemini-v3", label: "Gemini v3 — Delfa API (gratuit)", provider: "delfa-gemini-v3", available: true },
+    { id: "delfa-gemini", label: "Gemini — Delfa API", provider: "delfa-gemini", available: true },
+    { id: "delfa-deepseek-v4", label: "DeepSeek V4 — Delfa API", provider: "delfa-deepseek-v4", available: true },
+    { id: "pollinations", label: "GPT-6 Luna — Pollinations", provider: "pollinations", available: true },
+    { id: "openrouter/free", label: "OpenRouter Free — auto-router (clé requise)", provider: "openrouter", available: !!process.env.OPENROUTER_API_KEY },
+    { id: "custom/default", label: "Endpoint personnalisé (LLM_BASE_URL)", provider: "custom", available: !!process.env.LLM_BASE_URL && !!process.env.LLM_API_KEY },
   ];
 }
