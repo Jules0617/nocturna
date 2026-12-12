@@ -7,21 +7,22 @@ import path from "path";
 import { WORKSPACE_DIR } from "@/lib/nocturna-server";
 
 const MAX_FILE_BYTES = 300 * 1024;
-const MAX_DEPTH = 3;
+const MAX_DEPTH = 8;
 
 export interface WorkspaceFile {
   path: string;
   content: string;
 }
 
-/** Sanitise un chemin relatif : pas de "..", pas d'absolu, max 3 niveaux. */
+/** Sanitise un chemin relatif : pas de "..", pas d'absolu, max 8 niveaux.
+ *  Les segments Unicode (accents, etc.) sont acceptés. */
 export function safeRelPath(rawPath: string): string | null {
   const normalized = rawPath.replace(/\\/g, "/").replace(/^\/+/, "").trim();
   if (!normalized || normalized.includes("\0") || normalized.includes("..")) return null;
   const segments = normalized.split("/").filter((s) => s && s !== "." && s !== "..");
   if (segments.length === 0 || segments.length > MAX_DEPTH) return null;
   for (const seg of segments) {
-    if (!/^[A-Za-z0-9._-]+$/.test(seg)) return null;
+    if (!/^[\p{L}\p{N}._-]+$/u.test(seg)) return null;
   }
   return segments.join("/");
 }

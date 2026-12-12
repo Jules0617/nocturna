@@ -52,14 +52,14 @@ export default function SideDrawer({
       />
 
       {/* Panneau */}
-      <aside className="relative flex h-full w-full max-w-lg flex-col overflow-y-auto border-l border-white/10 bg-[#0f1220] p-4 shadow-2xl [scrollbar-width:thin] sm:p-6 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-white/10 [&::-webkit-scrollbar-track]:bg-transparent">
+      <aside className="relative flex h-full w-full max-w-lg flex-col overflow-y-auto border-l border-[#E5E3DB] bg-[#FAF9F5] p-4 shadow-2xl [scrollbar-width:thin] sm:p-6 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-[#E5E3DB] [&::-webkit-scrollbar-track]:bg-transparent">
         <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-[#e8eaf6]">Projets &amp; mémoire</h2>
+          <h2 className="text-lg font-semibold text-[#1F1E1D]">Projets &amp; mémoire</h2>
           <button
             type="button"
             onClick={onClose}
             aria-label="Fermer"
-            className="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 text-[#9aa1c9] transition hover:bg-white/[0.06] hover:text-[#e8eaf6]"
+            className="flex h-9 w-9 items-center justify-center rounded-full border border-[#E5E3DB] text-[#6B6B66] transition hover:bg-[#F0EEE6] hover:text-[#1F1E1D]"
           >
             <X className="h-4 w-4" aria-hidden />
           </button>

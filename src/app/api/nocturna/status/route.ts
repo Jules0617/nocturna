@@ -15,6 +15,8 @@ interface StatusResponse {
 
 /** Ligne "RAPPORT DE LIVRAISON" imprimée par nocturna.py à la fin d'un run. */
 const REPORT_MARKER = "RAPPORT DE LIVRAISON";
+/** Taille max du log renvoyé au client (les jobs longs peuvent produire des Mo). */
+const MAX_LOG_CHARS = 100_000;
 
 export async function GET(request: NextRequest) {
   const id = sanitizeJobId(request.nextUrl.searchParams.get("id"));
@@ -60,14 +62,22 @@ export async function GET(request: NextRequest) {
   }
 
   const hasReport = log.includes(REPORT_MARKER);
-  const exitDone = !processAlive;
+  // Marqueur de fin écrit par la route start (plus fiable que le PID,
+  // qui peut être recyclé par l'OS après la mort du job).
+  let doneMarker = false;
+  try {
+    doneMarker = fs.existsSync(`${pidPath}.done`);
+  } catch {
+    doneMarker = false;
+  }
+  const exitDone = !processAlive || hasReport || doneMarker;
   const failed = /Traceback|❌|ERREUR DE LANCEMENT/.test(log);
 
   const status: StatusResponse["status"] = exitDone ? "done" : "running";
 
   const response: StatusResponse = {
     status,
-    log,
+    log: log.length > MAX_LOG_CHARS ? log.slice(-MAX_LOG_CHARS) : log,
     exitDone,
     hasReport,
     failed: exitDone && failed,

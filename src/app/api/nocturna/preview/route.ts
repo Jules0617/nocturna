@@ -161,6 +161,11 @@ export async function GET(request: NextRequest) {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
+      // Le HTML généré est du code non fiable : il ne doit jamais tourner
+      // dans l'origine de l'app (vol de localStorage, etc.), même en
+      // navigation directe. "sandbox" sans allow-same-origin = origine opaque.
+      "Content-Security-Policy": "sandbox",
+      "X-Frame-Options": "SAMEORIGIN",
     },
   });
 }

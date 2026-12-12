@@ -48,7 +48,7 @@ function formatSize(bytes: number): string {
 }
 
 const SCROLLBAR =
-  "[scrollbar-width:thin] [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-white/10 [&::-webkit-scrollbar-track]:bg-transparent";
+  "[scrollbar-width:thin] [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-[#E5E3DB] [&::-webkit-scrollbar-track]:bg-transparent";
 
 export default function ProjectExplorer({
   projects,
@@ -147,6 +147,8 @@ export default function ProjectExplorer({
   // Ouvre automatiquement le projet fraîchement généré quand il apparaît.
   useEffect(() => {
     if (highlight && projects.some((p) => p.name === highlight) && selected !== highlight) {
+      // Ouvre le projet en chargeant son contenu depuis l'API.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       void openProject(highlight);
     }
   }, [highlight, projects, selected, openProject]);
@@ -157,17 +159,17 @@ export default function ProjectExplorer({
   return (
     <section
       aria-labelledby="explorer-title"
-      className="animate-fade-in-up rounded-2xl border border-white/10 bg-white/[0.03] p-4 shadow-xl shadow-black/20 backdrop-blur-sm sm:p-6"
+      className="animate-fade-in-up rounded-2xl border border-[#E5E3DB] bg-white p-4 shadow-xl shadow-black/20 backdrop-blur-sm sm:p-6"
     >
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <h2 id="explorer-title" className="flex items-center gap-2 text-lg font-semibold text-[#e8eaf6]">
-          <FolderOpen className="h-5 w-5 text-[#a99dff]" aria-hidden />
+        <h2 id="explorer-title" className="flex items-center gap-2 text-lg font-semibold text-[#1F1E1D]">
+          <FolderOpen className="h-5 w-5 text-[#D97757]" aria-hidden />
           Explorateur de projets
         </h2>
         <button
           type="button"
           onClick={onRefresh}
-          className="inline-flex min-h-[36px] items-center gap-2 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-[#9aa1c9] transition hover:-translate-y-0.5 hover:border-[#7c6cff]/50 hover:text-[#a99dff] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7c6cff]/50"
+          className="inline-flex min-h-[36px] items-center gap-2 rounded-lg border border-[#E5E3DB] bg-[#F5F4ED] px-3 py-1.5 text-xs text-[#6B6B66] transition hover:-translate-y-0.5 hover:border-[#D97757]/50 hover:text-[#D97757] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D97757]/50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden />
           Rafraîchir
@@ -178,10 +180,10 @@ export default function ProjectExplorer({
         {/* Liste des projets */}
         <div
           aria-label="Liste des projets"
-          className={`max-h-96 overflow-y-auto rounded-xl border border-white/10 bg-[#0a0d18] ${SCROLLBAR}`}
+          className={`max-h-96 overflow-y-auto rounded-xl border border-[#E5E3DB] bg-[#FFFFFF] ${SCROLLBAR}`}
         >
           {projects.length === 0 && !loading && (
-            <p className="p-4 text-sm text-[#5c6389]">
+            <p className="p-4 text-sm text-[#A3A099]">
               Aucun projet généré pour le moment.
             </p>
           )}
@@ -190,16 +192,16 @@ export default function ProjectExplorer({
               key={p.name}
               type="button"
               onClick={() => void openProject(p.name)}
-              className={`flex w-full items-start gap-2 border-b border-white/[0.06] px-3 py-2.5 text-left transition last:border-b-0 ${
+              className={`flex w-full items-start gap-2 border-b border-[#E5E3DB] px-3 py-2.5 text-left transition last:border-b-0 ${
                 selected === p.name
-                  ? "bg-[#7c6cff]/15 text-[#e8eaf6]"
-                  : "text-[#9aa1c9] hover:bg-white/[0.05] hover:text-[#e8eaf6]"
+                  ? "bg-[#D97757]/15 text-[#1F1E1D]"
+                  : "text-[#6B6B66] hover:bg-[#F5F4ED] hover:text-[#1F1E1D]"
               }`}
             >
-              <Folder className="mt-0.5 h-4 w-4 shrink-0 text-[#a99dff]" aria-hidden />
+              <Folder className="mt-0.5 h-4 w-4 shrink-0 text-[#D97757]" aria-hidden />
               <span className="min-w-0">
                 <span className="block truncate font-mono text-sm font-medium">{p.name}</span>
-                <span className="block text-xs text-[#5c6389]">
+                <span className="block text-xs text-[#A3A099]">
                   {p.files} fichiers · {formatSize(p.size)} ·{" "}
                   {new Date(p.modified).toLocaleDateString("fr-FR")}
                 </span>
@@ -211,18 +213,18 @@ export default function ProjectExplorer({
         {/* Arborescence + contenu */}
         <div className="min-w-0">
           {!selected && (
-            <p className="rounded-xl border border-dashed border-white/10 px-4 py-8 text-center text-sm text-[#5c6389]">
+            <p className="rounded-xl border border-dashed border-[#E5E3DB] px-4 py-8 text-center text-sm text-[#A3A099]">
               Sélectionne un projet à gauche pour explorer son arborescence.
             </p>
           )}
 
           {selected && (
             <div className="grid grid-cols-1 gap-4 xl:grid-cols-[240px_1fr]">
-              <div className={`max-h-96 overflow-y-auto rounded-xl border border-white/10 bg-[#0a0d18] p-2 ${SCROLLBAR}`}>
-                <p className="mb-1 px-2 font-mono text-xs font-semibold text-[#a99dff]">
+              <div className={`max-h-96 overflow-y-auto rounded-xl border border-[#E5E3DB] bg-[#FFFFFF] p-2 ${SCROLLBAR}`}>
+                <p className="mb-1 px-2 font-mono text-xs font-semibold text-[#D97757]">
                   {selected}
                 </p>
-                {treeLoading && <p className="px-2 py-1 text-xs text-[#5c6389]">Chargement...</p>}
+                {treeLoading && <p className="px-2 py-1 text-xs text-[#A3A099]">Chargement...</p>}
                 {treeError && (
                   <p role="alert" className="px-2 py-1 text-xs text-red-300">{treeError}</p>
                 )}
@@ -232,11 +234,11 @@ export default function ProjectExplorer({
                     return (
                       <div
                         key={entry.path}
-                        className="flex items-center gap-1 px-2 py-1 font-mono text-xs text-[#9aa1c9]"
+                        className="flex items-center gap-1 px-2 py-1 font-mono text-xs text-[#6B6B66]"
                         style={{ paddingLeft: `${8 + depth * 14}px` }}
                       >
-                        <ChevronRight className="h-3 w-3 text-[#5c6389]" aria-hidden />
-                        <Folder className="h-3.5 w-3.5 text-[#a99dff]" aria-hidden />
+                        <ChevronRight className="h-3 w-3 text-[#A3A099]" aria-hidden />
+                        <Folder className="h-3.5 w-3.5 text-[#D97757]" aria-hidden />
                         <span className="truncate">{entry.path.split("/").pop()}</span>
                       </div>
                     );
@@ -248,25 +250,25 @@ export default function ProjectExplorer({
                       onClick={() => void openFile(selected, entry.path)}
                       className={`flex w-full items-center gap-1.5 rounded px-2 py-1 text-left font-mono text-xs transition ${
                         file?.path === entry.path
-                          ? "bg-[#7c6cff]/20 text-[#e8eaf6]"
-                          : "text-[#9aa1c9] hover:bg-white/[0.05] hover:text-[#e8eaf6]"
+                          ? "bg-[#D97757]/20 text-[#1F1E1D]"
+                          : "text-[#6B6B66] hover:bg-[#F5F4ED] hover:text-[#1F1E1D]"
                       }`}
                       style={{ paddingLeft: `${8 + depth * 14}px` }}
                     >
-                      <FileText className="h-3.5 w-3.5 shrink-0 text-[#5c6389]" aria-hidden />
+                      <FileText className="h-3.5 w-3.5 shrink-0 text-[#A3A099]" aria-hidden />
                       <span className="truncate">{entry.path.split("/").pop()}</span>
                     </button>
                   );
                 })}
               </div>
 
-              <div className="min-w-0 rounded-xl border border-white/10 bg-[#0a0d18]">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] px-4 py-2.5">
-                  <p className="flex min-w-0 items-center gap-2 font-mono text-xs text-[#9aa1c9]">
-                    <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[#a99dff]" aria-hidden />
+              <div className="min-w-0 rounded-xl border border-[#E5E3DB] bg-[#FFFFFF]">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5E3DB] px-4 py-2.5">
+                  <p className="flex min-w-0 items-center gap-2 font-mono text-xs text-[#6B6B66]">
+                    <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[#D97757]" aria-hidden />
                     <span className="truncate">{file?.path ?? "aucun fichier sélectionné"}</span>
                     {file?.truncated && (
-                      <span className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-[#a99dff]">
+                      <span className="shrink-0 rounded bg-[#F0EEE6] px-1.5 py-0.5 text-[10px] text-[#D97757]">
                         tronqué 50 Ko
                       </span>
                     )}
@@ -275,7 +277,7 @@ export default function ProjectExplorer({
                     <button
                       type="button"
                       onClick={togglePreview}
-                      className="inline-flex min-h-[32px] shrink-0 items-center gap-1.5 rounded-lg border border-[#7c6cff]/50 bg-[#7c6cff]/10 px-3 py-1 text-xs font-medium text-[#a99dff] transition hover:brightness-125 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7c6cff]/50"
+                      className="inline-flex min-h-[32px] shrink-0 items-center gap-1.5 rounded-lg border border-[#D97757]/50 bg-[#D97757]/10 px-3 py-1 text-xs font-medium text-[#D97757] transition hover:brightness-125 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D97757]/50"
                     >
                       {previewLoading ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
@@ -297,9 +299,9 @@ export default function ProjectExplorer({
                   <div
                     role="status"
                     aria-label="Chargement de l'aperçu"
-                    className="flex h-72 flex-col items-center justify-center gap-3 text-[#9aa1c9]"
+                    className="flex h-72 flex-col items-center justify-center gap-3 text-[#6B6B66]"
                   >
-                    <Loader2 className="h-6 w-6 animate-spin text-[#a99dff]" aria-hidden />
+                    <Loader2 className="h-6 w-6 animate-spin text-[#D97757]" aria-hidden />
                     <p className="text-xs">Inline des assets (CSS + JS)...</p>
                   </div>
                 )}
@@ -318,16 +320,16 @@ export default function ProjectExplorer({
                     title={`Aperçu de ${file?.path}`}
                     srcDoc={previewHtml}
                     sandbox="allow-scripts"
-                    className="h-80 w-full border-0 bg-[#0f1220]"
+                    className="h-80 w-full border-0 bg-[#FAF9F5]"
                   />
                 )}
 
                 {fileLoading ? (
-                  <p className="p-4 text-sm text-[#5c6389]">Chargement du fichier...</p>
+                  <p className="p-4 text-sm text-[#A3A099]">Chargement du fichier...</p>
                 ) : (
                   file && (
                     <pre
-                      className={`max-h-96 overflow-auto p-4 font-mono text-xs leading-relaxed text-[#c9cdf1] ${SCROLLBAR}`}
+                      className={`max-h-96 overflow-auto p-4 font-mono text-xs leading-relaxed text-[#3D3D3A] ${SCROLLBAR}`}
                     >
                       {file.binary
                         ? "(fichier binaire — contenu non affichable)"
@@ -336,7 +338,7 @@ export default function ProjectExplorer({
                   )
                 )}
                 {!file && !fileLoading && !previewOpen && (
-                  <p className="p-4 text-sm text-[#5c6389]">
+                  <p className="p-4 text-sm text-[#A3A099]">
                     Clique sur un fichier de l&apos;arborescence pour afficher son contenu.
                   </p>
                 )}
@@ -347,7 +349,7 @@ export default function ProjectExplorer({
       </div>
 
       {selectedProject && (
-        <p className="mt-4 flex items-center gap-1.5 text-xs text-[#5c6389]">
+        <p className="mt-4 flex items-center gap-1.5 text-xs text-[#A3A099]">
           <ExternalLink className="h-3 w-3" aria-hidden />
           Projet stocké dans download/nocturna/workspace/{selectedProject.name}/
         </p>

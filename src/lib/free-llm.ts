@@ -133,14 +133,18 @@ function appendAttachmentsToText(
 ): LLMMessage[] {
   const parts = attachments && attachments.length > 0 ? buildAttachmentParts(attachments) : [];
   if (parts.length === 0) return messages;
+  const texts = parts
+    .map((p) => (typeof p.text === "string" ? p.text : "\n\n[fichier joint non analysable par ce modèle]"))
+    .join("");
   const out = [...messages];
   if (out.length > 0 && out[out.length - 1].role === "user") {
     const last = { ...out[out.length - 1] };
-    const texts = parts
-      .map((p) => (typeof p.text === "string" ? p.text : "\n\n[fichier joint non analysable par ce modèle]"))
-      .join("");
     last.content += texts;
     out[out.length - 1] = last;
+  } else {
+    // Dernier message = assistant (ou historique vide) : les pièces jointes
+    // ne doivent jamais être perdues silencieusement.
+    out.push({ role: "user", content: `Pièces jointes :${texts}` });
   }
   return out;
 }
@@ -159,12 +163,23 @@ interface GeminiContent {
   parts: GeminiPart[];
 }
 
-/** Historique → format natif Gemini (role user/model, parts [{text}]). */
+/** Historique → format natif Gemini (role user/model, parts [{text}]).
+ *  Gemini exige des rôles alternés : les messages consécutifs de même rôle
+ *  sont fusionnés (sinon l'API renvoie 400). */
 function toGeminiContents(messages: LLMMessage[]): GeminiContent[] {
-  return messages.map((m) => ({
-    role: m.role === "assistant" ? ("model" as const) : ("user" as const),
-    parts: [{ text: m.content }],
-  }));
+  const out: GeminiContent[] = [];
+  for (const m of messages) {
+    const role = m.role === "assistant" ? ("model" as const) : ("user" as const);
+    const last = out[out.length - 1];
+    if (last && last.role === role) {
+      last.parts.push({ text: m.content });
+    } else {
+      out.push({ role, parts: [{ text: m.content }] });
+    }
+  }
+  // Gemini exige que la conversation commence par "user".
+  if (out.length > 0 && out[0].role === "model") out.shift();
+  return out;
 }
 
 /** system + historique → prompt texte unique (endpoints 1-tour). */
@@ -358,9 +373,12 @@ export async function chatLLM(params: ChatParams): Promise<LLMResult> {
       try {
         return await provider.fn(params);
       } catch (err) {
-        const e = err as LLMError;
-        errors.push(`${provider.name}: ${e.message}`);
-        if (!e.retryable || attempt > RETRIES_PER_ENDPOINT) break;
+        // Les erreurs simples (ex. "Réponse Gemini sans texte") sont
+        // considérées comme transitoires : on retente avant de basculer.
+        const retryable = err instanceof LLMError ? err.retryable : true;
+        const message = err instanceof Error ? err.message : String(err);
+        errors.push(`${provider.name}: ${message}`);
+        if (!retryable || attempt > RETRIES_PER_ENDPOINT) break;
         await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
       }
     }

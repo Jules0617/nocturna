@@ -3,8 +3,6 @@ import path from "path";
 
 function resolveNocturnaDir(): string {
   if (process.env.NOCTURNA_DIR) return process.env.NOCTURNA_DIR;
-  const local = "/home/z/my-project/download/nocturna";
-  if (fs.existsSync(path.join(local, "nocturna.py"))) return local;
   // repo cloné (GitHub / Vercel) : l'agent est dans <racine>/nocturna
   return path.join(process.cwd(), "nocturna");
 }
@@ -20,10 +18,8 @@ export const NOCTURNA_DIR = resolveNocturnaDir();
 export const WORKSPACE_DIR = resolveWorkspaceDir();
 export const JOBS_DIR = path.join(WORKSPACE_DIR, "_webui_jobs");
 export const DB_PATH = path.join(WORKSPACE_DIR, "nocturna.db");
-// Binaire Python : override par NOCTURNA_PYTHON ; sinon venv local si présent.
-export const PYTHON_BIN =
-  process.env.NOCTURNA_PYTHON ||
-  (fs.existsSync("/home/z/.venv/bin/python3") ? "/home/z/.venv/bin/python3" : "python3");
+// Binaire Python : override par NOCTURNA_PYTHON, sinon "python3" du PATH.
+export const PYTHON_BIN = process.env.NOCTURNA_PYTHON || "python3";
 export const NOCTURNA_CLI = path.join(NOCTURNA_DIR, "nocturna.py");
 
 export function ensureJobsDir(): void {

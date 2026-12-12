@@ -46,10 +46,10 @@ function formatSize(bytes: number): string {
 }
 
 function AttachmentIcon({ mime }: { mime: string }) {
-  if (mime.startsWith("image/")) return <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[#79c0ff]" aria-hidden />;
+  if (mime.startsWith("image/")) return <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[#C6613F]" aria-hidden />;
   if (/\.(py|js|ts|json|html|css)$/i.test(mime) || mime.includes("javascript") || mime.includes("json"))
-    return <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[#7ee787]" aria-hidden />;
-  return <FileText className="h-3.5 w-3.5 shrink-0 text-[#d2a8ff]" aria-hidden />;
+    return <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[#4A7C59]" aria-hidden />;
+  return <FileText className="h-3.5 w-3.5 shrink-0 text-[#6B6B66]" aria-hidden />;
 }
 
 export default function ChatInput({
@@ -93,9 +93,8 @@ export default function ChatInput({
   const selectedInfo = models.find((m) => m.id === selectedModel);
 
   return (
-    /* Bordure dégradée animée autour de la carte */
-    <div className="rounded-[24px] p-[1.5px] transition-transform duration-150 hover:-translate-y-[1px]">
-      <div className="animated-gradient-border rounded-[24px]">
+    /* Carte de saisie façon Claude : blanche, bordure discrète, ombre douce */
+    <div>
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -106,7 +105,7 @@ export default function ChatInput({
             if (canSend) onSubmit();
           }}
           aria-label="Saisie du message"
-          className="rounded-[23px] border border-[#30363d] bg-[#161b22] shadow-[0_8px_30px_rgba(0,0,0,0.4)] transition-colors duration-200 focus-within:border-[#7c6cff]/50"
+          className="rounded-[20px] border border-[#E5E3DB] bg-white shadow-[0_2px_12px_rgba(31,30,29,0.06)] transition-colors duration-200 focus-within:border-[#D97757]/60"
         >
           {/* Chips d'attachement */}
           {attachments.length > 0 && (
@@ -114,7 +113,7 @@ export default function ChatInput({
               {attachments.map((a, i) => (
                 <div
                   key={`${a.name}-${i}`}
-                  className="flex items-center gap-2 rounded-xl border border-[#30363d] bg-[#0d1117] py-1 pl-2 pr-1"
+                  className="flex items-center gap-2 rounded-xl border border-[#E5E3DB] bg-[#FAF9F5] py-1 pl-2 pr-1"
                 >
                   {a.previewUrl ? (
                     <img
@@ -123,19 +122,19 @@ export default function ChatInput({
                       className="h-10 w-10 rounded-lg object-cover"
                     />
                   ) : (
-                    <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#161b22]">
+                    <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#FFFFFF]">
                       <AttachmentIcon mime={a.mime} />
                     </span>
                   )}
                   <span className="min-w-0 max-w-[160px]">
-                    <span className="block truncate font-mono text-[11px] text-[#e6edf3]">{a.name}</span>
-                    <span className="block font-mono text-[10px] text-[#8b949e]">{formatSize(a.size)}</span>
+                    <span className="block truncate font-mono text-[11px] text-[#1F1E1D]">{a.name}</span>
+                    <span className="block font-mono text-[10px] text-[#6B6B66]">{formatSize(a.size)}</span>
                   </span>
                   <button
                     type="button"
                     onClick={() => onRemoveAttachment(i)}
                     aria-label={`Retirer ${a.name}`}
-                    className="flex h-6 w-6 items-center justify-center rounded-full text-[#8b949e] transition-colors duration-150 hover:bg-[#30363d] hover:text-[#ff7b72]"
+                    className="flex h-6 w-6 items-center justify-center rounded-full text-[#6B6B66] transition-colors duration-150 hover:bg-[#E5E3DB] hover:text-[#C0392B]"
                   >
                     <X className="h-3.5 w-3.5" aria-hidden />
                   </button>
@@ -151,8 +150,8 @@ export default function ChatInput({
             onKeyDown={handleKeyDown}
             rows={1}
             aria-label="Message pour Nocturna"
-            placeholder="Réponds à Nocturna... (discute, demande, débogue, crée)"
-            className="w-full resize-none bg-transparent px-5 pt-4 text-[15px] leading-6 text-[#e6edf3] outline-none placeholder:text-[#8b949e]"
+            placeholder="Message Nocturna… (Entrée pour envoyer, Maj+Entrée pour une nouvelle ligne)"
+            className="w-full resize-none bg-transparent px-5 pt-4 text-[15px] leading-6 text-[#1F1E1D] outline-none placeholder:text-[#6B6B66]"
           />
 
           <div className="flex items-center justify-between gap-2 px-3 pb-3 pt-1">
@@ -176,7 +175,7 @@ export default function ChatInput({
                 aria-label="Joindre des fichiers (images, PDF, texte)"
                 title="Joindre des fichiers (images, PDF, texte)"
                 disabled={disabled}
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#30363d] text-[#8b949e] transition-all duration-150 hover:-translate-y-[1px] hover:border-[#7c6cff]/60 hover:text-[#e6edf3] disabled:opacity-50"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#E5E3DB] text-[#6B6B66] transition-all duration-150 hover:-translate-y-[1px] hover:border-[#D97757]/60 hover:text-[#1F1E1D] disabled:opacity-50"
               >
                 <Paperclip className="h-4 w-4" aria-hidden />
               </button>
@@ -185,12 +184,12 @@ export default function ChatInput({
                 <DropdownMenuTrigger asChild>
                   <button
                     type="button"
-                    className="inline-flex min-h-[36px] min-w-0 items-center gap-1.5 rounded-full border border-[#30363d] bg-transparent px-3 py-1.5 font-mono text-[12px] text-[#8b949e] transition-colors duration-150 hover:border-[#7c6cff]/50 hover:text-[#e6edf3]"
+                    className="inline-flex min-h-[36px] min-w-0 items-center gap-1.5 rounded-full border border-[#E5E3DB] bg-transparent px-3 py-1.5 font-mono text-[12px] text-[#6B6B66] transition-colors duration-150 hover:border-[#D97757]/50 hover:text-[#1F1E1D]"
                     aria-label="Choisir le modèle"
                   >
                     <span
                       className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                        selectedModel === DEFAULT_MODEL_ID ? "bg-[#3ce6cf]" : "bg-[#79c0ff]"
+                        selectedModel === DEFAULT_MODEL_ID ? "bg-[#D97757]" : "bg-[#C6613F]"
                       }`}
                       aria-hidden
                     />
@@ -202,27 +201,27 @@ export default function ChatInput({
                 </DropdownMenuTrigger>
                 <DropdownMenuContent
                   align="start"
-                  className="rounded-xl border-[#30363d] bg-[#161b22] text-[#e6edf3]"
+                  className="rounded-xl border-[#E5E3DB] bg-[#FFFFFF] text-[#1F1E1D]"
                 >
                   {models.length === 0 && (
-                    <div className="px-3 py-2 font-mono text-[13px] text-[#8b949e]">Chargement...</div>
+                    <div className="px-3 py-2 font-mono text-[13px] text-[#6B6B66]">Chargement...</div>
                   )}
                   {models.map((m) => (
                     <DropdownMenuItem
                       key={m.id}
                       disabled={!m.available}
                       onClick={() => onModelChange(m.id)}
-                      className="flex-col items-start gap-0.5 text-[13px] focus:bg-[#30363d]/60 focus:text-[#e6edf3]"
+                      className="flex-col items-start gap-0.5 text-[13px] focus:bg-[#E5E3DB]/60 focus:text-[#1F1E1D]"
                     >
                       <span className="flex items-center gap-2 font-mono">
                         {m.id}
                         {m.id === DEFAULT_MODEL_ID && (
-                          <span className="rounded-full bg-gradient-to-r from-[#7c6cff] to-[#3ce6cf] px-1.5 py-0.5 text-[9px] font-medium text-white">
+                          <span className="rounded-full bg-[#D97757] px-1.5 py-0.5 text-[9px] font-medium text-white">
                             défaut
                           </span>
                         )}
                       </span>
-                      <span className="text-[11px] text-[#8b949e]">{m.label}</span>
+                      <span className="text-[11px] text-[#6B6B66]">{m.label}</span>
                     </DropdownMenuItem>
                   ))}
                 </DropdownMenuContent>
@@ -235,27 +234,26 @@ export default function ChatInput({
                 type="submit"
                 aria-label="Arrêter la génération"
                 title="Arrêter la génération"
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#ff7b72] text-white transition-all duration-150 hover:-translate-y-[1px] hover:opacity-90"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#C0392B] text-white transition-colors duration-150 hover:bg-[#A93226]"
               >
-                <Square className="h-4 w-4 fill-current" aria-hidden />
+                <Square className="h-3.5 w-3.5 fill-current" aria-hidden />
               </button>
             ) : (
               <button
                 type="submit"
                 disabled={!canSend}
                 aria-label="Envoyer le message"
-                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-all duration-150 hover:-translate-y-[1px] ${
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition-colors duration-150 ${
                   canSend
-                    ? "bg-gradient-to-r from-[#7c6cff] to-[#3ce6cf] text-white hover:opacity-90"
-                    : "bg-[#30363d] text-[#8b949e]"
+                    ? "bg-[#D97757] text-white hover:bg-[#C6613F]"
+                    : "bg-[#F0EEE6] text-[#A3A099]"
                 }`}
               >
-                <ArrowUp className="h-5 w-5" aria-hidden />
+                <ArrowUp className="h-[18px] w-[18px]" aria-hidden />
               </button>
             )}
           </div>
         </form>
-      </div>
     </div>
   );
 }

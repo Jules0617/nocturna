@@ -21,17 +21,18 @@ export async function generateImage(
     const timer = setTimeout(() => controller.abort(), IMAGE_TIMEOUT_MS);
     try {
       const res = await fetch(url, { signal: controller.signal });
-      clearTimeout(timer);
       if (res.ok) {
         const contentType = res.headers.get("content-type") ?? "image/jpeg";
-        if (!contentType.startsWith("image/")) {
-          // Réponse JSON d'erreur du service → réessayer.
-        } else {
+        if (contentType.startsWith("image/")) {
+          // Le timeout couvre aussi la lecture du corps (arrayBuffer).
           const buf = Buffer.from(await res.arrayBuffer());
           return `data:${contentType};base64,${buf.toString("base64")}`;
         }
+        // Réponse JSON d'erreur du service → réessayer.
       }
     } catch {
+      /* réseau / timeout → réessayer */
+    } finally {
       clearTimeout(timer);
     }
     if (attempt < IMAGE_RETRIES) {

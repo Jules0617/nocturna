@@ -55,13 +55,49 @@ function truncateMessages(messages: SessionMessage[]): SessionMessage[] {
   return messages.slice(-MAX_MESSAGES);
 }
 
-function persist(sessions: ChatSession[], activeId: string | null): void {
+/** Version allégée pour le fallback quota : contenus d'artifacts tronqués. */
+function slimSessions(sessions: ChatSession[]): ChatSession[] {
+  return sessions.map((s) => ({
+    ...s,
+    messages: s.messages.map((m) => ({
+      ...m,
+      artifact: m.artifact
+        ? {
+            ...m.artifact,
+            files: m.artifact.files.map((f) => ({
+              ...f,
+              content: f.content.length > 4000 ? f.content.slice(0, 4000) : f.content,
+            })),
+          }
+        : m.artifact,
+    })),
+    artifact: s.artifact
+      ? {
+          ...s.artifact,
+          files: s.artifact.files.map((f) => ({
+            ...f,
+            content: f.content.length > 4000 ? f.content.slice(0, 4000) : f.content,
+          })),
+        }
+      : s.artifact,
+  }));
+}
+
+/** Persiste ; retourne false si le quota localStorage est dépassé. */
+function persist(sessions: ChatSession[], activeId: string | null): boolean {
   try {
     localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions.slice(0, MAX_SESSIONS)));
     if (activeId) localStorage.setItem(ACTIVE_KEY, activeId);
     else localStorage.removeItem(ACTIVE_KEY);
+    return true;
   } catch {
-    /* quota dépassé — tant pis */
+    // Quota dépassé : réessaie avec une version allégée (artifacts tronqués).
+    try {
+      localStorage.setItem(SESSIONS_KEY, JSON.stringify(slimSessions(sessions.slice(0, MAX_SESSIONS))));
+      return false;
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -140,6 +176,7 @@ export function useChatSessions() {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
+  const [storageWarning, setStorageWarning] = useState(false);
   const activeIdRef = useRef<string | null>(null);
 
   // Chargement APRÈS le montage (pas pendant le SSR → pas de mismatch d'hydratation).
@@ -163,7 +200,10 @@ export function useChatSessions() {
   // Persistance write-through à chaque mutation.
   useEffect(() => {
     if (!hydrated) return;
-    persist(sessions, activeId);
+    const ok = persist(sessions, activeId);
+    // Le warning reflète le résultat de l'écriture réelle dans localStorage.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setStorageWarning(!ok);
   }, [sessions, activeId, hydrated]);
 
   const activeSession = useMemo(
@@ -323,19 +363,18 @@ export function useChatSessions() {
     setActiveId(id);
   }, []);
 
-  const deleteSession = useCallback(
-    (id: string) => {
-      const next = sessions.filter((s) => s.id !== id);
-      setSessions(next);
+  const deleteSession = useCallback((id: string) => {
+    setSessions((prev) => {
+      const next = prev.filter((s) => s.id !== id);
       if (activeIdRef.current === id) {
         const mostRecent =
           next.length > 0 ? [...next].sort((a, b) => b.updatedAt - a.updatedAt)[0].id : null;
         activeIdRef.current = mostRecent;
         setActiveId(mostRecent);
       }
-    },
-    [sessions]
-  );
+      return next;
+    });
+  }, []);
 
   const renameSession = useCallback((id: string, title: string) => {
     const clean = title.trim().slice(0, 80);
@@ -354,6 +393,7 @@ export function useChatSessions() {
     sessions,
     activeId,
     activeSession,
+    storageWarning,
     newSession,
     sendMessage,
     appendAssistant,

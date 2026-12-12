@@ -12,6 +12,7 @@ import {
 } from "@/lib/nocturna-server";
 
 export const runtime = "nodejs";
+export const maxDuration = 60;
 
 type StartMode = "scaffold" | "build" | "algo" | "apk" | "clone";
 
@@ -131,7 +132,15 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  fs.writeSync(logFd, `[nocturna-webui] job ${jobId}\n[nocturna-webui] mode=${mode} name=${name} stack=${stack || "-"} maxSteps=${maxSteps}\n[nocturna-webui] cmd: ${PYTHON_BIN} ${NOCTURNA_CLI} ${args.join(" ")}\n\n`);
+  try {
+    fs.writeSync(logFd, `[nocturna-webui] job ${jobId}\n[nocturna-webui] mode=${mode} name=${name} stack=${stack || "-"} maxSteps=${maxSteps}\n[nocturna-webui] cmd: ${PYTHON_BIN} ${NOCTURNA_CLI} ${args.join(" ")}\n\n`);
+  } catch (err) {
+    try { fs.closeSync(logFd); } catch { /* ignore */ }
+    return NextResponse.json(
+      { error: `Impossible d'écrire le log : ${(err as Error).message}` },
+      { status: 500 }
+    );
+  }
 
   try {
     const child = spawn(PYTHON_BIN, [NOCTURNA_CLI, ...args], {
@@ -140,10 +149,19 @@ export async function POST(request: NextRequest) {
       stdio: ["ignore", logFd, logFd],
       env: { ...process.env, PYTHONUNBUFFERED: "1" },
     });
+    // Le child a hérité du fd : le parent peut le fermer immédiatement
+    // (sinon un descripteur fuit à chaque job).
+    try { fs.closeSync(logFd); } catch { /* ignore */ }
 
     if (child.pid) {
       fs.writeFileSync(pidPath, String(child.pid), "utf8");
     }
+    // Marqueur de fin : évite de dépendre uniquement du PID (réutilisable).
+    child.on("exit", (code) => {
+      try {
+        fs.writeFileSync(`${pidPath}.done`, String(code ?? 0), "utf8");
+      } catch { /* best-effort */ }
+    });
 
     // Sur Vercel (serverless), les process détachés sont tués à la fin de la
     // fonction : pour les modes rapides (scaffold), on attend la fin en synchrone.
@@ -164,7 +182,7 @@ export async function POST(request: NextRequest) {
       child.unref();
     }
   } catch (err) {
-    fs.writeSync(logFd, `\n[nocturna-webui] ERREUR DE LANCEMENT : ${(err as Error).message}\n`);
+    try { fs.writeSync(logFd, `\n[nocturna-webui] ERREUR DE LANCEMENT : ${(err as Error).message}\n`); } catch { /* ignore */ }
     try { fs.closeSync(logFd); } catch { /* ignore */ }
     return NextResponse.json(
       { error: `Échec du lancement du process : ${(err as Error).message}` },

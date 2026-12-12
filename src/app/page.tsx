@@ -141,6 +141,7 @@ export default function NocturnaPage() {
     sessions,
     activeId,
     activeSession,
+    storageWarning,
     newSession,
     sendMessage,
     appendAssistant,
@@ -178,6 +179,15 @@ export default function NocturnaPage() {
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  /** Dernière requête envoyée (pour le bouton Réessayer). */
+  const lastRequestRef = useRef<{
+    messages: Array<{ role: "user" | "assistant"; content: string }>;
+    replace?: boolean;
+    attachments?: UploadAttachment[];
+  } | null>(null);
+  /** Réponse en cours de révélation progressive (effet streaming façon Claude). */
+  const [streamingContent, setStreamingContent] = useState<string | null>(null);
+  const streamTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const artifact = activeSession?.artifact ?? null;
 
@@ -208,7 +218,7 @@ export default function NocturnaPage() {
   /* Auto-scroll doux */
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [activeSession?.messages.length, waiting]);
+  }, [activeSession?.messages.length, waiting, streamingContent]);
 
   const loadProjects = useCallback(async () => {
     setProjectsLoading(true);
@@ -226,6 +236,8 @@ export default function NocturnaPage() {
   }, []);
 
   useEffect(() => {
+    // Cette fonction démarre un fetch ; ses mises à jour d'état surviennent après la réponse.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     void loadProjects();
   }, [loadProjects]);
 
@@ -293,7 +305,7 @@ export default function NocturnaPage() {
     });
   }, []);
 
-  /* --- Appel API + mise à jour de la session --- */
+  /* --- Appel API + révélation progressive (streaming façon Claude) --- */
   const callChat = useCallback(
     async (
       apiMessages: Array<{ role: "user" | "assistant"; content: string }>,
@@ -302,11 +314,13 @@ export default function NocturnaPage() {
         attachments?: UploadAttachment[];
       }
     ) => {
+      lastRequestRef.current = { messages: apiMessages, replace: opts?.replace, attachments: opts?.attachments };
       const controller = new AbortController();
       abortRef.current = controller;
       setWaiting(true);
       setErrorMsg(null);
       setElapsed(0);
+      setStreamingContent(null);
       try {
         const payload: Record<string, unknown> = {
           messages: apiMessages,
@@ -333,23 +347,64 @@ export default function NocturnaPage() {
           durationMs: data.durationMs,
           image: data.imageGenerated,
         };
-        if (opts?.replace) {
-          replaceLastAssistant(data.reply, data.artifact, data.provider, data.model, meta);
+        const commit = (reply: string) => {
+          if (opts?.replace) {
+            replaceLastAssistant(reply, data.artifact, data.provider, data.model, meta);
+          } else {
+            appendAssistant(reply, data.artifact, data.provider, data.model, meta);
+          }
+          if (data.artifact) {
+            setPanelOpen(true);
+            setMobileView("chat");
+          }
+        };
+
+        // Révélation progressive mot à mot (les providers gratuits ne
+        // streamment pas en SSE : on simule le streaming côté client).
+        const full = data.reply ?? "";
+        if (full.length > 0 && !controller.signal.aborted) {
+          const words = full.split(/(?<=\s)/);
+          let idx = 0;
+          setStreamingContent("");
+          await new Promise<void>((resolve) => {
+            streamTimerRef.current = setInterval(() => {
+              if (controller.signal.aborted) {
+                if (streamTimerRef.current) clearInterval(streamTimerRef.current);
+                resolve();
+                return;
+              }
+              // ~4 mots par tick : lisible sans être lent.
+              idx = Math.min(words.length, idx + 4);
+              setStreamingContent(words.slice(0, idx).join(""));
+              if (idx >= words.length) {
+                if (streamTimerRef.current) clearInterval(streamTimerRef.current);
+                resolve();
+              }
+            }, 16);
+          });
+          const revealed = words.slice(0, idx).join("");
+          setStreamingContent(null);
+          commit(revealed || full);
         } else {
-          appendAssistant(data.reply, data.artifact, data.provider, data.model, meta);
-        }
-        if (data.artifact) {
-          setPanelOpen(true);
-          setMobileView("chat");
+          commit(full);
         }
       } catch (err) {
         if ((err as Error).name === "AbortError") {
-          // Génération interrompue : note légère dans la conversation.
-          appendAssistant("*(génération interrompue)*", null);
+          // Arrêt par l'utilisateur : on conserve le texte déjà révélé.
+          setStreamingContent((partial) => {
+            if (partial && partial.trim()) {
+              appendAssistant(partial + "\n\n*(génération interrompue)*", null);
+            } else {
+              appendAssistant("*(génération interrompue)*", null);
+            }
+            return null;
+          });
         } else {
           setErrorMsg((err as Error).message);
         }
       } finally {
+        if (streamTimerRef.current) clearInterval(streamTimerRef.current);
+        setStreamingContent(null);
         setWaiting(false);
         setExpectRealtime(false);
         abortRef.current = null;
@@ -357,6 +412,13 @@ export default function NocturnaPage() {
     },
     [selectedModel, appendAssistant, replaceLastAssistant]
   );
+
+  /** Réessaye la dernière requête (bouton "Réessayer" après erreur). */
+  const handleRetry = useCallback(() => {
+    const last = lastRequestRef.current;
+    if (!last || waiting) return;
+    void callChat(last.messages, { replace: last.replace, attachments: last.attachments });
+  }, [waiting, callChat]);
 
   const handleSubmit = useCallback(() => {
     const text = input.trim();
@@ -391,10 +453,15 @@ export default function NocturnaPage() {
     (title: string) => {
       if (waiting) return;
       setExpectRealtime(false);
+      // Inclure l'historique existant (sinon la suggestion perd le contexte).
+      const prior = (activeSession?.messages ?? []).map((m) => ({
+        role: m.role,
+        content: m.content,
+      }));
       sendMessage({ role: "user", content: title } as SessionMessage);
-      void callChat([{ role: "user", content: title }]);
+      void callChat([...prior, { role: "user", content: title }]);
     },
-    [waiting, sendMessage, callChat]
+    [waiting, activeSession, sendMessage, callChat]
   );
 
   const handleImprove = useCallback(() => {
@@ -542,7 +609,7 @@ export default function NocturnaPage() {
     !waiting && messages.length > 0 && messages[messages.length - 1].role === "assistant";
 
   return (
-    <div className="flex h-screen overflow-hidden bg-[#0d1117] text-[#e6edf3]">
+    <div className="flex h-screen overflow-hidden bg-[#FAF9F5] text-[#1F1E1D]">
       {/* Sidebar desktop (collapsible) + mobile (overlay) */}
       {(sidebarOpen || mobileSidebarOpen) && (
         <Sidebar
@@ -560,16 +627,9 @@ export default function NocturnaPage() {
       )}
 
       {/* Colonne conversation */}
-      <section aria-label="Conversation" className="flex min-w-0 flex-1 flex-col">
-        {/* Header façon barre d'onglet terminal */}
-        <div className="group flex shrink-0 items-center gap-2 border-b border-[#30363d] bg-[#161b22] px-3 py-2.5 sm:px-4">
-          {/* 3 points terminal */}
-          <div className="flex shrink-0 items-center gap-1.5" aria-hidden>
-            <span className="h-2.5 w-2.5 rounded-full bg-[#ff7b72] opacity-70 transition-opacity duration-150 group-hover:animate-dot-glow" />
-            <span className="h-2.5 w-2.5 rounded-full bg-[#f2cc60] opacity-70 transition-opacity duration-150 group-hover:animate-dot-glow [animation-delay:150ms]" />
-            <span className="h-2.5 w-2.5 rounded-full bg-[#7ee787] opacity-70 transition-opacity duration-150 group-hover:animate-dot-glow [animation-delay:300ms]" />
-          </div>
-
+      <section aria-label="Conversation" className="flex min-w-0 flex-1 flex-col bg-[#FAF9F5]">
+        {/* En-tête minimal façon Claude */}
+        <div className="flex shrink-0 items-center gap-2 px-3 py-2.5 sm:px-4">
           <button
             type="button"
             onClick={() => {
@@ -578,7 +638,7 @@ export default function NocturnaPage() {
             }}
             aria-label={sidebarOpen ? "Masquer l'historique" : "Afficher l'historique"}
             title="Historique des conversations"
-            className="ml-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[#8b949e] transition-all duration-150 hover:-translate-y-[1px] hover:bg-white/[0.06] hover:text-[#e6edf3]"
+            className="ml-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[#6B6B66] transition-all duration-150 hover:-translate-y-[1px] hover:bg-[#F0EEE6] hover:text-[#1F1E1D]"
           >
             <PanelLeft className="h-4 w-4" aria-hidden />
           </button>
@@ -597,14 +657,14 @@ export default function NocturnaPage() {
                 }}
                 autoFocus
                 aria-label="Titre de la conversation"
-                className="min-w-0 max-w-[320px] flex-1 rounded-lg border border-[#7c6cff]/60 bg-[#0d1117] px-3 py-1 font-mono text-sm text-[#e6edf3] outline-none"
+                className="min-w-0 max-w-[320px] flex-1 rounded-lg border border-[#D97757]/60 bg-[#FAF9F5] px-3 py-1 font-mono text-sm text-[#1F1E1D] outline-none"
               />
             ) : (
               <button
                 type="button"
                 onDoubleClick={startTitleEdit}
                 title="Double-clic pour renommer"
-                className="min-w-0 flex-1 truncate rounded-lg px-2 py-1 text-left font-mono text-sm text-[#8b949e] transition-colors duration-150 hover:bg-white/[0.04] hover:text-[#e6edf3] sm:max-w-[420px]"
+                className="min-w-0 flex-1 truncate rounded-lg px-2 py-1 text-left text-sm font-medium text-[#3D3D3A] transition-colors duration-150 hover:bg-[#F5F4ED] sm:max-w-[420px]"
               >
                 {activeSession.title}
               </button>
@@ -619,7 +679,7 @@ export default function NocturnaPage() {
                 onClick={handleExport}
                 aria-label="Exporter la conversation en markdown"
                 title="Exporter la conversation (.md)"
-                className="flex h-8 w-8 items-center justify-center rounded-md text-[#8b949e] transition-all duration-150 hover:-translate-y-[1px] hover:bg-white/[0.06] hover:text-[#e6edf3]"
+                className="flex h-8 w-8 items-center justify-center rounded-md text-[#6B6B66] transition-all duration-150 hover:-translate-y-[1px] hover:bg-[#F0EEE6] hover:text-[#1F1E1D]"
               >
                 <Download className="h-4 w-4" aria-hidden />
               </button>
@@ -628,7 +688,7 @@ export default function NocturnaPage() {
               <button
                 type="button"
                 onClick={handleNewChat}
-                className="inline-flex min-h-[32px] items-center gap-1.5 rounded-full bg-gradient-to-r from-[#7c6cff] to-[#3ce6cf] px-3 py-1.5 font-mono text-xs font-medium text-white transition-all duration-150 hover:-translate-y-[1px] hover:opacity-90"
+                className="inline-flex min-h-[32px] items-center gap-1.5 rounded-full bg-[#D97757] px-3 py-1.5 font-mono text-xs font-medium text-white transition-all duration-150 hover:bg-[#C6613F]"
               >
                 <Plus className="h-3.5 w-3.5" aria-hidden />
                 <span className="hidden sm:inline">Nouveau chat</span>
@@ -638,7 +698,7 @@ export default function NocturnaPage() {
               type="button"
               onClick={() => setDrawerOpen(true)}
               aria-label="Ouvrir le panneau des projets"
-              className="flex h-8 w-8 items-center justify-center rounded-md text-[#8b949e] transition-all duration-150 hover:-translate-y-[1px] hover:bg-white/[0.06] hover:text-[#e6edf3]"
+              className="flex h-8 w-8 items-center justify-center rounded-md text-[#6B6B66] transition-all duration-150 hover:-translate-y-[1px] hover:bg-[#F0EEE6] hover:text-[#1F1E1D]"
             >
               <FolderOpen className="h-4 w-4" aria-hidden />
             </button>
@@ -646,7 +706,7 @@ export default function NocturnaPage() {
               type="button"
               onClick={() => setDrawerOpen(true)}
               aria-label="Ouvrir le panneau de la base de données"
-              className="flex h-8 w-8 items-center justify-center rounded-md text-[#8b949e] transition-all duration-150 hover:-translate-y-[1px] hover:bg-white/[0.06] hover:text-[#e6edf3]"
+              className="flex h-8 w-8 items-center justify-center rounded-md text-[#6B6B66] transition-all duration-150 hover:-translate-y-[1px] hover:bg-[#F0EEE6] hover:text-[#1F1E1D]"
             >
               <Database className="h-4 w-4" aria-hidden />
             </button>
@@ -662,23 +722,21 @@ export default function NocturnaPage() {
             }`}
           >
             {isEmpty ? (
-              /* État initial façon Claude, centré dans la colonne */
+              /* Accueil façon Claude : salut centré + suggestions en pilules */
               <div className="flex flex-1 flex-col items-center justify-center px-5 pb-4">
-                <span aria-hidden className="animate-moon-halo text-5xl">
+                <span aria-hidden className="text-4xl">
                   🌙
                 </span>
-                <h1 className="mt-4 text-center font-serif font-normal text-[#e6edf3] [font-size:clamp(30px,5vw,42px)]">
-                  Que souhaitez-vous faire ? <span className="animate-caret font-mono text-[#3ce6cf]">▌</span>
+                <h1 className="mt-4 text-center font-serif font-normal text-[#1F1E1D] [font-size:clamp(28px,4vw,38px)]">
+                  Comment puis-je vous aider aujourd&apos;hui ?
                 </h1>
-                <p className="mt-2 text-center text-[15px] text-[#8b949e]">
-                  L&apos;agent de{" "}
-                  <span className="bg-gradient-to-r from-[#7c6cff] to-[#3ce6cf] bg-clip-text font-medium text-transparent">
-                    Delfa Frost
-                  </span>{" "}
-                  qui comprend, conseille et code.
+                <p className="mt-2 max-w-md text-center text-[15px] leading-relaxed text-[#6B6B66]">
+                  Posez une question, déboguez un problème ou décrivez un projet
+                  à construire — Nocturna répond et code comme un assistant
+                  conversationnel.
                 </p>
 
-                <div className="mt-9 grid w-full max-w-xl grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="mt-8 flex w-full max-w-xl flex-wrap items-center justify-center gap-2">
                   {SUGGESTIONS.map((s) => {
                     const Icon = s.icon;
                     return (
@@ -686,16 +744,11 @@ export default function NocturnaPage() {
                         key={s.title}
                         type="button"
                         onClick={() => handleSuggestion(s.title)}
-                        className="group flex items-start gap-3 rounded-2xl border border-[#30363d] bg-[#161b22] px-4 py-3.5 text-left transition-all duration-150 hover:-translate-y-[1px] hover:border-[#7c6cff]/60 hover:shadow-[0_4px_20px_rgba(124,108,255,0.15)]"
+                        title={s.sub}
+                        className="inline-flex min-h-[40px] items-center gap-2 rounded-full border border-[#E5E3DB] bg-white px-4 py-2 text-[14px] text-[#3D3D3A] transition-colors duration-150 hover:border-[#D97757]/50 hover:bg-[#F5F4ED]"
                       >
-                        <Icon
-                          className="mt-0.5 h-4 w-4 shrink-0 text-[#3ce6cf]/80 transition-colors duration-150 group-hover:text-[#3ce6cf]"
-                          aria-hidden
-                        />
-                        <span className="min-w-0">
-                          <span className="block text-[14px] font-medium text-[#e6edf3]">{s.title}</span>
-                          <span className="block font-mono text-xs text-[#8b949e]">{s.sub}</span>
-                        </span>
+                        <Icon className="h-4 w-4 shrink-0 text-[#D97757]" aria-hidden />
+                        {s.title}
                       </button>
                     );
                   })}
@@ -707,12 +760,12 @@ export default function NocturnaPage() {
                   <div key={i} className="group/msg animate-fade-up mb-5">
                     {m.role === "user" ? (
                       <div className="flex flex-col items-end">
-                        <div className="max-w-[85%] rounded-[18px] border border-[#30363d] bg-[#1c2733] px-4 py-2.5 text-[15px] leading-relaxed text-[#e6edf3]">
+                        <div className="max-w-[85%] rounded-[18px] bg-[#F0EEE6] px-4 py-2.5 text-[15px] leading-relaxed text-[#1F1E1D]">
                           {m.content}
                         </div>
                         <div className="mt-1 flex items-center gap-1.5">
                           {m.attachments && m.attachments.length > 0 && (
-                            <span className="font-mono text-[10px] text-[#555f6e]">
+                            <span className="font-mono text-[10px] text-[#A3A099]">
                               📎 {m.attachments.map((a) => a.name).join(", ")}
                             </span>
                           )}
@@ -720,10 +773,10 @@ export default function NocturnaPage() {
                             type="button"
                             onClick={() => handleCopyMessage(i, m.content)}
                             aria-label="Copier le message"
-                            className="flex h-6 w-6 items-center justify-center rounded-md text-[#555f6e] opacity-0 transition-all duration-150 hover:text-[#e6edf3] group-hover/msg:opacity-100"
+                            className="flex h-6 w-6 items-center justify-center rounded-md text-[#A3A099] opacity-0 transition-all duration-150 hover:text-[#1F1E1D] group-hover/msg:opacity-100"
                           >
                             {copiedIdx === i ? (
-                              <Check className="h-3.5 w-3.5 text-[#7ee787]" aria-hidden />
+                              <Check className="h-3.5 w-3.5 text-[#4A7C59]" aria-hidden />
                             ) : (
                               <Copy className="h-3.5 w-3.5" aria-hidden />
                             )}
@@ -736,7 +789,7 @@ export default function NocturnaPage() {
 
                         {/* Image générée */}
                         {m.image && (
-                          <div className="mt-3 inline-flex flex-col gap-2 rounded-2xl border border-[#30363d] bg-[#161b22] p-3">
+                          <div className="mt-3 inline-flex flex-col gap-2 rounded-2xl border border-[#E5E3DB] bg-[#FFFFFF] p-3">
                             <img
                               src={m.image.data}
                               alt={`Image générée : ${m.image.prompt}`}
@@ -759,7 +812,7 @@ export default function NocturnaPage() {
                                   a.click();
                                   URL.revokeObjectURL(url);
                                 }}
-                                className="inline-flex min-h-[30px] items-center gap-1.5 rounded-full border border-[#30363d] px-3 py-1 font-mono text-xs text-[#8b949e] transition-colors duration-150 hover:text-[#e6edf3]"
+                                className="inline-flex min-h-[30px] items-center gap-1.5 rounded-full border border-[#E5E3DB] px-3 py-1 font-mono text-xs text-[#6B6B66] transition-colors duration-150 hover:text-[#1F1E1D]"
                               >
                                 <Download className="h-3 w-3" aria-hidden />
                                 Télécharger
@@ -767,11 +820,11 @@ export default function NocturnaPage() {
                               <button
                                 type="button"
                                 onClick={() => handleCopyMessage(-1 - i, m.image!.prompt)}
-                                className="inline-flex min-h-[30px] items-center gap-1.5 rounded-full border border-[#30363d] px-3 py-1 font-mono text-xs text-[#8b949e] transition-colors duration-150 hover:text-[#e6edf3]"
+                                className="inline-flex min-h-[30px] items-center gap-1.5 rounded-full border border-[#E5E3DB] px-3 py-1 font-mono text-xs text-[#6B6B66] transition-colors duration-150 hover:text-[#1F1E1D]"
                               >
                                 {copiedIdx === -1 - i ? (
                                   <>
-                                    <Check className="h-3 w-3 text-[#7ee787]" aria-hidden /> Copié
+                                    <Check className="h-3 w-3 text-[#4A7C59]" aria-hidden /> Copié
                                   </>
                                 ) : (
                                   <>
@@ -787,14 +840,14 @@ export default function NocturnaPage() {
                           <button
                             type="button"
                             onClick={openArtifactCard}
-                            className="mt-2 flex w-full items-center gap-3 rounded-2xl border border-[#30363d] bg-[#161b22] px-4 py-3 text-left transition-all duration-150 hover:-translate-y-[1px] hover:border-[#3ce6cf]/60"
+                            className="mt-2 flex w-full items-center gap-3 rounded-2xl border border-[#E5E3DB] bg-[#FFFFFF] px-4 py-3 text-left transition-all duration-150 hover:-translate-y-[1px] hover:border-[#D97757]/60"
                           >
-                            <Package className="h-5 w-5 shrink-0 text-[#3ce6cf]" aria-hidden />
+                            <Package className="h-5 w-5 shrink-0 text-[#D97757]" aria-hidden />
                             <span className="min-w-0 flex-1">
-                              <span className="block truncate font-mono text-[14px] text-[#e6edf3]">
+                              <span className="block truncate font-mono text-[14px] text-[#1F1E1D]">
                                 📦 {m.artifact.name}
                               </span>
-                              <span className="block font-mono text-xs text-[#8b949e]">
+                              <span className="block font-mono text-xs text-[#6B6B66]">
                                 {m.artifact.files.length} fichier
                                 {m.artifact.files.length > 1 ? "s" : ""} · Aperçu / Ouvrir
                               </span>
@@ -804,23 +857,23 @@ export default function NocturnaPage() {
 
                         {/* Meta temps réel + actions */}
                         <div className="mt-1.5 flex items-center gap-3">
-                          <p className="font-mono text-[11px] text-[#555f6e]">
-                            {m.intent && <span className="text-[#d2a8ff]">{m.intent}</span>}
+                          <p className="font-mono text-[11px] text-[#A3A099]">
+                            {m.intent && <span className="text-[#6B6B66]">{m.intent}</span>}
                             {m.intent && m.provider && " · "}
                             {m.provider && <span>{m.provider}</span>}
                             {m.durationMs && ` · ${(m.durationMs / 1000).toFixed(1)}s`}
                             {m.sources && m.sources.length > 0 && (
-                              <span className="text-[#79c0ff]"> · 🌐 {m.sources.length} sources citées</span>
+                              <span className="text-[#C6613F]"> · 🌐 {m.sources.length} sources citées</span>
                             )}
                           </p>
                           <button
                             type="button"
                             onClick={() => handleCopyMessage(i, m.content)}
                             aria-label="Copier la réponse"
-                            className="flex h-6 w-6 items-center justify-center rounded-md text-[#555f6e] opacity-0 transition-all duration-150 hover:text-[#e6edf3] group-hover/msg:opacity-100"
+                            className="flex h-6 w-6 items-center justify-center rounded-md text-[#A3A099] opacity-0 transition-all duration-150 hover:text-[#1F1E1D] group-hover/msg:opacity-100"
                           >
                             {copiedIdx === i ? (
-                              <Check className="h-3.5 w-3.5 text-[#7ee787]" aria-hidden />
+                              <Check className="h-3.5 w-3.5 text-[#4A7C59]" aria-hidden />
                             ) : (
                               <Copy className="h-3.5 w-3.5" aria-hidden />
                             )}
@@ -831,7 +884,7 @@ export default function NocturnaPage() {
                               onClick={handleRegenerate}
                               aria-label="Régénérer la réponse"
                               title="Régénérer"
-                              className="flex h-6 w-6 items-center justify-center rounded-md text-[#555f6e] opacity-0 transition-all duration-150 hover:text-[#e6edf3] group-hover/msg:opacity-100"
+                              className="flex h-6 w-6 items-center justify-center rounded-md text-[#A3A099] opacity-0 transition-all duration-150 hover:text-[#1F1E1D] group-hover/msg:opacity-100"
                             >
                               <RotateCcw className="h-3.5 w-3.5" aria-hidden />
                             </button>
@@ -842,15 +895,33 @@ export default function NocturnaPage() {
                   </div>
                 ))}
 
-                {waiting && <TerminalLoader showRealtime={expectRealtime} elapsed={elapsed} />}
+                {/* Réponse en cours de révélation progressive */}
+                {streamingContent !== null && (
+                  <div className="mb-5">
+                    <Markdown>{streamingContent}</Markdown>
+                    <span className="animate-caret ml-0.5 inline-block h-4 w-[7px] translate-y-1 bg-[#D97757]" aria-hidden />
+                  </div>
+                )}
+
+                {waiting && streamingContent === null && (
+                  <TerminalLoader showRealtime={expectRealtime} elapsed={elapsed} />
+                )}
+
+                {storageWarning && (
+                  <p role="status" className="mb-5 rounded-xl border border-[#E5E3DB] bg-[#F5F4ED] px-4 py-2.5 text-[13px] text-[#6B6B66]">
+                    ⚠️ Stockage local presque plein : les anciens projets volumineux
+                    ont été tronqués pour conserver l&apos;historique. Pensez à
+                    exporter ou vider l&apos;historique.
+                  </p>
+                )}
 
                 {errorMsg && (
-                  <div role="alert" className="mb-5 rounded-2xl border border-[#ff7b72]/40 bg-[#161b22] px-4 py-3">
-                    <p className="text-sm text-[#e6edf3]/85">Oups, un souci est survenu : {errorMsg}</p>
+                  <div role="alert" className="mb-5 rounded-2xl border border-[#C0392B]/40 bg-[#FFFFFF] px-4 py-3">
+                    <p className="text-sm text-[#1F1E1D]/85">Oups, un souci est survenu : {errorMsg}</p>
                     <button
                       type="button"
-                      onClick={handleSubmit}
-                      className="mt-2 inline-flex min-h-[36px] items-center rounded-full bg-gradient-to-r from-[#7c6cff] to-[#3ce6cf] px-4 py-1.5 text-sm font-medium text-white transition-all duration-150 hover:-translate-y-[1px]"
+                      onClick={handleRetry}
+                      className="mt-2 inline-flex min-h-[36px] items-center rounded-full bg-[#D97757] px-4 py-1.5 text-sm font-medium text-white transition-colors duration-150 hover:bg-[#C6613F]"
                     >
                       Réessayer
                     </button>
@@ -861,7 +932,7 @@ export default function NocturnaPage() {
             )}
 
             {/* Saisie */}
-            <div className="shrink-0 bg-[#0d1117] px-4 pb-4 pt-2 sm:px-6">
+            <div className="shrink-0 bg-[#FAF9F5] px-4 pb-4 pt-2 sm:px-6">
               <div className="mx-auto max-w-[760px]">
                 <ChatInput
                   value={input}
@@ -898,7 +969,7 @@ export default function NocturnaPage() {
 
           {/* Panneau artifact — mobile plein écran */}
           {artifact && mobileView === "artifact" && (
-            <div className="fixed inset-0 z-40 flex bg-[#0d1117] md:hidden">
+            <div className="fixed inset-0 z-40 flex bg-[#FAF9F5] md:hidden">
               <ArtifactPanel
                 artifact={artifact}
                 version={artifactVersion}
@@ -914,7 +985,7 @@ export default function NocturnaPage() {
             <button
               type="button"
               onClick={() => setMobileView("artifact")}
-              className="fixed bottom-24 right-4 z-30 inline-flex min-h-[44px] items-center gap-2 rounded-full bg-gradient-to-r from-[#7c6cff] to-[#3ce6cf] px-4 py-2.5 font-mono text-sm font-medium text-white shadow-lg transition-all duration-150 hover:-translate-y-[1px] md:hidden"
+              className="fixed bottom-24 right-4 z-30 inline-flex min-h-[44px] items-center gap-2 rounded-full bg-[#D97757] px-4 py-2.5 font-mono text-sm font-medium text-white shadow-lg transition-all duration-150 hover:-translate-y-[1px] md:hidden"
             >
               <Package className="h-4 w-4" aria-hidden />
               Aperçu

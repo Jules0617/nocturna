@@ -145,16 +145,16 @@ function isSafeUrl(raw: string): boolean {
 /** Lit une page web : strip script/style/tags, max 4000 chars. */
 export async function fetchPage(url: string): Promise<{ title: string; text: string } | null> {
   if (!isSafeUrl(url)) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
     const res = await fetch(url, {
       headers: { "User-Agent": UA, Accept: "text/html,*/*" },
       signal: controller.signal,
       redirect: "follow",
     });
-    clearTimeout(timer);
     if (!res.ok) return null;
+    // Le timeout couvre aussi la lecture du corps (res.text).
     const html = (await res.text()).slice(0, 300_000);
     const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
     const title = titleMatch ? unescapeEntities(titleMatch[1]).trim().slice(0, 200) : url;
@@ -173,19 +173,20 @@ export async function fetchPage(url: string): Promise<{ title: string; text: str
     return { title, text };
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 /** Proxy Delfa suggest (https://delfaapi.vercel.app/api/search/suggest). */
 export async function suggestQueries(q: string): Promise<string[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
     const res = await fetch(
       `https://delfaapi.vercel.app/api/search/suggest?q=${encodeURIComponent(q)}`,
       { signal: controller.signal, headers: { "User-Agent": UA } }
     );
-    clearTimeout(timer);
     if (!res.ok) return [];
     const data = (await res.json()) as { success?: boolean; result?: unknown };
     if (Array.isArray(data.result)) {
@@ -194,6 +195,8 @@ export async function suggestQueries(q: string): Promise<string[]> {
     return [];
   } catch {
     return [];
+  } finally {
+    clearTimeout(timer);
   }
 }
 

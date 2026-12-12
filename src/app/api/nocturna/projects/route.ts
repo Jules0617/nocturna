@@ -147,6 +147,11 @@ export async function GET() {
     }
     projects.sort((a, b) => b.modified.localeCompare(a.modified));
   } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    // Workspace pas encore créé (installation fraîche) : liste vide, pas d'erreur.
+    if (code === "ENOENT") {
+      return NextResponse.json({ projects: [], db: null });
+    }
     return NextResponse.json(
       { projects: [], db: null, error: `Lecture du workspace impossible : ${(err as Error).message}` },
       { status: 500 }
